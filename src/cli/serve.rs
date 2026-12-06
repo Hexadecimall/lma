@@ -127,6 +127,9 @@ pub(super) fn parse(mut args: Args, command: Command) -> Result<Action, String> 
             "--projector" | "--mmproj" => {
                 config.projector = Some(PathBuf::from(args.value(&flag)?))
             }
+            "--draft-model" => {
+                config.draft_model = Some(PathBuf::from(args.value(&flag)?))
+            }
             "--chat-template" => {
                 config.chat_template = args.text(&flag)?;
                 if !crate::config::CHAT_TEMPLATES.contains(&config.chat_template.as_str()) {
@@ -257,6 +260,11 @@ pub(super) fn parse(mut args: Args, command: Command) -> Result<Action, String> 
             return Err(
                 "--expert-cache-mib does not support a vision projector (--projector/--mmproj)"
                     .into(),
+            );
+        }
+        if config.draft_model.is_some() {
+            return Err(
+                "--expert-cache-mib cannot be combined with --draft-model (-dl)".into(),
             );
         }
     }
@@ -842,6 +850,30 @@ mod tests {
         assert!(
             crate::cli::parse(["s", "missing.gguf", "--api", "llama", "-d"].map(OsString::from),)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn draft_model_flag_parses_across_short_and_nss_and_rejects_expert_cache() {
+        for argv in [
+            vec!["s", "qwen2.5:7b", "-dl", "qwen2.5:0.5b"],
+            vec!["nss", "serve", "qwen2.5:7b", "--draft-model", "qwen2.5:0.5b"],
+            vec!["c", "qwen2.5:7b", "-dl", "qwen2.5:0.5b"],
+        ] {
+            let config = match plan(&argv).job {
+                Job::Serve(config) => config,
+                Job::Launch(config) => config.serve,
+                _ => panic!("expected serve/launch"),
+            };
+            assert_eq!(config.draft_model, Some(PathBuf::from("qwen2.5:0.5b")));
+        }
+        assert!(
+            crate::cli::parse(
+                ["s", "m", "-dl", "draft", "-e", "64"]
+                    .into_iter()
+                    .map(std::ffi::OsString::from)
+            )
+            .is_err()
         );
     }
 

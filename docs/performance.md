@@ -823,6 +823,8 @@ All runs below matched SHA-256 output hashes and exact token counts (`100%` pari
 - **Adaptive lossless 63-token speculative window (`src/runtime/speculation.rs`, `src/runtime/inference.rs`)**:
   - Raised `MAX_DRAFT_TOKENS` from `15` to **`63`** (aligned to the `82 ms` `n=32` and `113 ms` `n=64` Metal 4 batched matmul tiles).
   - Starts at `15.min(max_draft)` so unmatchable/novel prose pays zero extra verification cost, ramps `15 → 31 → 63` on confirmed acceptance streaks (`draft_index == draft.len()` with `draft.len() >= 12`), holds `>= 31` on `accepted >= 12`, and snaps back to `15` on `< 4` accepted or miss.
+- **Lossless two-model draft speculative decoding (`-dl` / `--draft-model`, `src/runtime/inference.rs`)**:
+  - Optional neural draft model (same vocab family, e.g., `lma s qwen2.5-coder:7b-base -dl qwen2.5-coder:0.5b`) with load-time tokenizer/BOS/EOS compatibility verification, persistent KV-cached `DraftSession`, adaptive draft window (`2..=12`), and two-tier selection (free n-gram cache for edits/repeats + neural draft model for fresh novel prose). Verified bit-for-bit token parity on CPU & Metal (`4` target decode calls vs `31` reference, `7.8×` fewer target calls).
 - **Hardware physics boundary (pure `n=1` decode)**:
   - On Apple M5's ~128 GB/s unified memory bus, a 4.4–4.7 GiB dense `Q4_K`/`Q6_K` model has a ~27–29 tok/s theoretical single-token DRAM bandwidth ceiling (~24 tok/s under Low Power Mode). Pure unspeculated `n=1` prose remains at that hardware ceiling; gains above 1× come strictly from exact lossless batched verification and faster short/medium prompt prefill.
 

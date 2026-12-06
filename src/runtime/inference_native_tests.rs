@@ -352,6 +352,68 @@ fn real_native_speculative_tokens_match_reference_and_recover() {
     eprintln!("verified speculative decoding saved {saved_calls} native decode calls");
 }
 
+#[test]
+#[ignore = "loads an explicitly selected GGUF twice (target + draft); CPU/Metal via LMA_TEST_TEXT_GPU_LAYERS"]
+fn real_native_draft_model_speculation_matches_reference() {
+    let (model, model_id) = explicit_native_text_model();
+    let base_config = ServeConfig {
+        model: model.clone(),
+        model_id,
+        context: 512,
+        batch: 32,
+        micro_batch: 32,
+        threads: 2,
+        gpu_layers: native_test_u32_env("LMA_TEST_TEXT_GPU_LAYERS", 0),
+        memory_fallback: "error".into(),
+        flash: "off".into(),
+        chat_template: "plain".into(),
+        ..Default::default()
+    };
+    let mut reference_engine = LlamaEngine::load(base_config.clone()).expect("load reference");
+    reference_engine.session.with_dependent_mut(|_, session| {
+        session.draft_history = None;
+        session.draft_session = None;
+    });
+    let mut request = text_request("Write a short paragraph about ocean waves:\n");
+    request.options.max_tokens = 32;
+    request.options.temperature = 0.0;
+    let expected = reference_engine.generate(request.clone(), &|| false).unwrap();
+    let (ref_tokens, ref_calls) = reference_engine.session.with_dependent(|_, session| {
+        (
+            session.generated_token_trace.clone(),
+            session.generation_decode_calls,
+        )
+    });
+    drop(reference_engine);
+
+    let mut draft_config = base_config;
+    draft_config.draft_model = Some(model);
+    let mut draft_engine = LlamaEngine::load(draft_config).expect("load with draft model");
+    draft_engine.session.with_dependent_mut(|_, session| {
+        // Isolate neural draft model path from n-gram cache.
+        session.draft_history = None;
+        session.generation_decode_calls = 0;
+        assert!(session.draft_session.is_some());
+    });
+    let actual = draft_engine.generate(request, &|| false).unwrap();
+    assert_generation_with_limit(&expected, &actual, 32, "draft-model speculative parity");
+    draft_engine.session.with_dependent(|_, session| {
+        assert_eq!(ref_tokens, session.generated_token_trace);
+        assert!(
+            session.generation_decode_calls < ref_calls,
+            "draft model must reduce target decode calls: draft={} vs ref={}",
+            session.generation_decode_calls,
+            ref_calls
+        );
+        eprintln!(
+            "draft-model speculation: {} target decode calls vs {} reference ({:.1}x fewer)",
+            session.generation_decode_calls,
+            ref_calls,
+            ref_calls as f64 / session.generation_decode_calls.max(1) as f64,
+        );
+    });
+}
+
 // Observe the production reset policy against real native memory, without a
 // second removal probe that would empty it before the policy gets to run.
 struct ObservedMemory<'a, 'model> {

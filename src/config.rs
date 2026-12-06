@@ -35,6 +35,8 @@ pub struct ServeConfig {
     pub model_id: Option<String>,
     pub ollama_dir: Option<PathBuf>,
     pub projector: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft_model: Option<PathBuf>,
     pub chat_template: String,
     /// Terminal reply cap: None keeps the default, Some(0) uses remaining context.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -104,6 +106,7 @@ impl Default for ServeConfig {
             model_id: None,
             ollama_dir: None,
             projector: None,
+            draft_model: None,
             chat_template: "auto".into(),
             chat_tokens: None,
             definition: None,

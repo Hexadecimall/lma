@@ -1019,9 +1019,10 @@ impl InferenceService {
     }
 }
 
-// The dependent session drops before this owner; the model drops before the backend.
+// The dependent session drops before this owner; models drop before the backend.
 struct LoadedModel {
     model: LlamaModel,
+    draft_model: Option<LlamaModel>,
     backend: LlamaBackend,
     chat_formatter: super::chat::Formatter,
     expert_history: Option<std::sync::Mutex<super::expert_history::ExpertHistory>>,
@@ -1068,6 +1069,7 @@ struct Session<'model> {
     reuse_prefix: bool,
     native_state: GenerationState,
     draft_history: Option<super::speculation::DraftHistory>,
+    draft_session: Option<DraftSession<'model>>,
     #[cfg(test)]
     generation_decode_calls: usize,
     #[cfg(test)]
@@ -1191,6 +1193,159 @@ struct EmbeddingSession<'model> {
     batch: LlamaBatch<'static>,
     encode: bool,
     limit: usize,
+}
+
+struct DraftSession<'model> {
+    context: LlamaContext<'model>,
+    batch: LlamaBatch<'static>,
+    cached_tokens: Vec<LlamaToken>,
+    batch_size: usize,
+    max_ctx: usize,
+    window: usize,
+    ordinary_attention: bool,
+}
+
+impl<'model> DraftSession<'model> {
+    fn reset(&mut self) {
+        self.cached_tokens.clear();
+        self.context.clear_kv_cache();
+        self.batch.clear();
+    }
+
+    fn propose(
+        &mut self,
+        prefix_without_last: &[LlamaToken],
+        last_token: LlamaToken,
+        count: usize,
+        vocab: &llama_cpp_2::vocab::LlamaVocab<'_>,
+    ) -> Vec<LlamaToken> {
+        let target_len = prefix_without_last.len() + 1;
+        if count == 0 || target_len >= self.max_ctx || self.batch_size == 0 {
+            return Vec::new();
+        }
+        // Compute longest common prefix with cached draft KV, clamped strictly
+        // below target_len so `last_token` is evaluated fresh with valid logits.
+        let mut common = 0usize;
+        let max_common = self.cached_tokens.len().min(prefix_without_last.len());
+        while common < max_common && self.cached_tokens[common] == prefix_without_last[common] {
+            common += 1;
+        }
+        if common < self.cached_tokens.len() {
+            let trimmed = self.ordinary_attention
+                && u32::try_from(common).is_ok_and(|pos| {
+                    matches!(self.context.clear_kv_cache_seq(Some(0), Some(pos), None), Ok(true))
+                })
+                && (common == 0
+                    || prefix_is_resident(
+                        common,
+                        self.context.kv_cache_seq_pos_min(0),
+                        self.context.kv_cache_seq_pos_max(0),
+                    ));
+            if !trimmed {
+                self.context.clear_kv_cache();
+                common = 0;
+            }
+            self.cached_tokens.truncate(common);
+        } else if common > 0
+            && !prefix_is_resident(
+                common,
+                self.context.kv_cache_seq_pos_min(0),
+                self.context.kv_cache_seq_pos_max(0),
+            )
+        {
+            self.context.clear_kv_cache();
+            self.cached_tokens.clear();
+            common = 0;
+        }
+
+        // Evaluate missing suffix `[common..target_len]` ending with `last_token`.
+        let mut pos = common;
+        while pos < target_len {
+            let end = (pos + self.batch_size).min(target_len);
+            self.batch.clear();
+            for idx in pos..end {
+                let tok = if idx < prefix_without_last.len() {
+                    prefix_without_last[idx]
+                } else {
+                    last_token
+                };
+                let want_logits = idx + 1 == target_len;
+                if self.batch.add(tok, idx as i32, &[0], want_logits).is_err() {
+                    self.reset();
+                    return Vec::new();
+                }
+            }
+            if self.context.decode(&mut self.batch).is_err() {
+                self.reset();
+                return Vec::new();
+            }
+            for idx in pos..end {
+                let tok = if idx < prefix_without_last.len() {
+                    prefix_without_last[idx]
+                } else {
+                    last_token
+                };
+                self.cached_tokens.push(tok);
+            }
+            pos = end;
+        }
+
+        // Roll forward up to `count` greedy draft tokens on the tiny draft model.
+        let mut draft = Vec::with_capacity(count);
+        for step in 0..count {
+            let Some(next) = greedy_token(self.context.get_logits_ith(-1)) else {
+                break;
+            };
+            if vocab.is_eog(next) {
+                break;
+            }
+            draft.push(next);
+            if step + 1 == count || self.cached_tokens.len() + 1 >= self.max_ctx {
+                break;
+            }
+            self.batch.clear();
+            if self
+                .batch
+                .add(next, self.cached_tokens.len() as i32, &[0], true)
+                .is_err()
+                || self.context.decode(&mut self.batch).is_err()
+            {
+                self.reset();
+                break;
+            }
+            self.cached_tokens.push(next);
+        }
+        draft
+    }
+}
+
+fn validate_draft_compatibility(target: &LlamaModel, draft: &LlamaModel) -> Result<(), String> {
+    if draft.n_vocab() != target.n_vocab() {
+        return Err(format!(
+            "draft model vocabulary size ({}) does not match target model ({}); pair a draft model from the same family",
+            draft.n_vocab(),
+            target.n_vocab(),
+        ));
+    }
+    let tv = target.vocab();
+    let dv = draft.vocab();
+    if dv.eos() != tv.eos() || dv.bos() != tv.bos() {
+        return Err(
+            "draft model special tokens (BOS/EOS) do not match target model; pair a draft model from the same family".into(),
+        );
+    }
+    let limit = target.n_vocab();
+    for id in [0, 1, 10, 42, 100, 500, 1000] {
+        if id < limit {
+            let tok = LlamaToken(id);
+            if dv.token_to_piece(tok, false, None) != tv.token_to_piece(tok, false, None) {
+                return Err(
+                    "draft model tokenizer does not match target model; pair a draft model from the same family".into(),
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 self_cell::self_cell! {
@@ -1411,6 +1566,12 @@ impl LlamaEngine {
         if let Some(path) = &config.projector {
             validate_gguf_file(path, "projector")?;
         }
+        if let Some(path) = &config.draft_model {
+            validate_gguf_file(path, "draft model")?;
+            if config.expert_cache_mib > 0 {
+                return Err("draft model speculation cannot be combined with expert_cache_mib".into());
+            }
+        }
         let report = backend_report(config.gpu_layers);
         eprintln!(
             "Backend request: compiled={}; requested={}; gpu_layers={}; memory_fallback={}. Actual tensor placement is not inferred from build features; see native device/offloaded-layer/buffer logs.",
@@ -1493,7 +1654,24 @@ impl LlamaEngine {
             }
         } else { None };
         let chat_formatter = super::chat::Formatter::load(&model, &config.chat_template)?;
-        ModelSession::try_new(LoadedModel { model, backend, chat_formatter, expert_history }, |loaded| {
+        let draft_model = if let Some(draft_path) = &config.draft_model {
+            let draft_params = model_memory_policy(
+                LlamaModelParams::default().with_n_gpu_layers(config.gpu_layers),
+                mode,
+            );
+            let draft = LlamaModel::load_from_file(&backend, draft_path, &draft_params)
+                .map_err(|error| format!("failed to load draft model {}: {error}", draft_path.display()))?;
+            validate_draft_compatibility(&model, &draft)?;
+            eprintln!(
+                "Draft model loaded: {} (vocab={}, speculative decoding active)",
+                draft_path.display(),
+                draft.n_vocab(),
+            );
+            Some(draft)
+        } else {
+            None
+        };
+        ModelSession::try_new(LoadedModel { model, draft_model, backend, chat_formatter, expert_history }, |loaded| {
             // Recurrent/hybrid state cannot in general be rolled back to a token prefix.
             let native_state = GenerationState::new(loaded.model.is_recurrent(), loaded.model.is_hybrid());
             let reuse_prefix = config.prompt_cache && native_state.ordinary_attention;
@@ -1512,6 +1690,35 @@ impl LlamaEngine {
                 .map(|path| vision::load(path, &loaded.model, &config))
                 .transpose()?;
             let batch_size = context.n_batch().min(config.batch).min(context.n_ctx().min(config.context));
+            let spec_enabled = reuse_prefix && std::env::var_os("LMA_DISABLE_SPECULATION").is_none();
+            let draft_session = if spec_enabled {
+                if let Some(draft_model) = &loaded.draft_model {
+                    let draft_params = generation_context_params(&config, kv_type);
+                    let draft_params = context_memory_policy(draft_params, mode, config.gpu_layers);
+                    let draft_ctx = draft_model
+                        .new_context(&loaded.backend, draft_params)
+                        .map_err(|error| format!("draft context creation failed: {error}"))?;
+                    let draft_ctx_max = draft_ctx.n_ctx().min(config.context) as usize;
+                    let draft_batch = draft_ctx
+                        .n_batch()
+                        .min(config.batch)
+                        .min(draft_ctx_max as u32) as usize;
+                    let max_d = speculative_draft_capacity(batch_size as usize, context.n_ubatch() as usize);
+                    Some(DraftSession {
+                        context: draft_ctx,
+                        batch: LlamaBatch::new(draft_batch.max(1), 1),
+                        cached_tokens: Vec::new(),
+                        batch_size: draft_batch.max(1),
+                        max_ctx: draft_ctx_max,
+                        window: 6.min(max_d).max(1),
+                        ordinary_attention: !draft_model.is_recurrent() && !draft_model.is_hybrid(),
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             Ok::<_, String>(Session {
                 batch: LlamaBatch::new(batch_size as usize, 1),
                 context,
@@ -1522,8 +1729,8 @@ impl LlamaEngine {
                 cached_output: Vec::new(),
                 reuse_prefix,
                 native_state,
-                draft_history: (reuse_prefix && std::env::var_os("LMA_DISABLE_SPECULATION").is_none())
-                    .then(super::speculation::DraftHistory::default),
+                draft_history: spec_enabled.then(super::speculation::DraftHistory::default),
+                draft_session,
                 #[cfg(test)]
                 generation_decode_calls: 0,
                 #[cfg(test)]
@@ -1871,6 +2078,9 @@ impl Session<'_> {
         self.cached_prompt.clear();
         self.cached_output.clear();
         self.native_state.reset(&mut self.context);
+        if let Some(draft) = &mut self.draft_session {
+            draft.reset();
+        }
     }
 
     fn discard_generated_state(&mut self) {
@@ -2141,28 +2351,27 @@ impl Session<'_> {
         let mut output_checkpoint = std::mem::take(&mut self.cached_output);
 
         let max_draft = speculative_draft_capacity(batch_size, self.context.n_ubatch() as usize);
+        let has_draft_model = self.draft_session.is_some();
         let mut speculate = !has_images
             && !has_grammar
             && controls.logprobs.is_none()
             && self.reuse_prefix
             && config.expert_cache_mib == 0
             && max_draft >= 1
-            && self.draft_history.is_some();
+            && (self.draft_history.is_some() || has_draft_model);
         let mut verified_tokens = if speculate {
             self.cached_prompt.clone()
         } else {
             Vec::new()
         };
-        if speculate {
-            self.draft_history
-                .as_mut()
-                .unwrap()
-                .begin_record(&verified_tokens);
+        if speculate && let Some(history) = self.draft_history.as_mut() {
+            history.begin_record(&verified_tokens);
         }
         let mut draft = Vec::new();
         let mut draft_index = 0usize;
         let mut draft_misses = 0usize;
         let mut draft_cooldown = 0usize;
+        let mut draft_from_model = false;
         // Start with the fast 16-token Metal 4 tile (1 + 15), and adaptively
         // ramp up to 31 (n=32) and 63 (n=64) on sustained acceptance streaks.
         let base_draft_window = 15.min(max_draft);
@@ -2262,10 +2471,9 @@ impl Session<'_> {
             }
             if speculate {
                 verified_tokens.push(token);
-                self.draft_history
-                    .as_mut()
-                    .unwrap()
-                    .push_live_token(token);
+                if let Some(history) = self.draft_history.as_mut() {
+                    history.push_live_token(token);
+                }
             }
             if append_budgeted_generation_utf8(
                 &mut decoder,
@@ -2287,7 +2495,11 @@ impl Session<'_> {
                         position += 1;
                         logits_index = draft_index as i32;
                         if draft_index == draft.len() {
-                            if draft.len() >= 12 {
+                            if draft_from_model {
+                                if let Some(ds) = self.draft_session.as_mut() {
+                                    ds.window = (ds.window + 2).min(12).min(max_draft).max(1);
+                                }
+                            } else if draft.len() >= 12 {
                                 draft_window = (draft_window * 2 + 1).min(max_draft);
                             }
                             draft.clear();
@@ -2314,38 +2526,71 @@ impl Session<'_> {
                         replay?;
                         position = verified_tokens.len() as i32;
                         self.draft_history = None;
+                        self.draft_session = None;
                         speculate = false;
                         draft.clear();
                         logits_index = -1;
                         continue;
                     }
                     let accepted = draft_index;
-                    let was_miss = accepted == 0 || (draft.len() >= 8 && accepted < 2);
-                    if was_miss {
-                        draft_window = base_draft_window;
-                        draft_misses += 1;
-                        if draft_misses >= 2 {
-                            draft_cooldown = 16;
-                            draft_misses = 0;
+                    if draft_from_model {
+                        if let Some(ds) = self.draft_session.as_mut() {
+                            if accepted == 0 {
+                                ds.window = (ds.window / 2).max(2).min(max_draft);
+                            } else if accepted >= 2 {
+                                ds.window = ds.window.max(6.min(max_draft));
+                            }
                         }
                     } else {
-                        draft_misses = 0;
-                        if accepted < 4 {
+                        let was_miss = accepted == 0 || (draft.len() >= 8 && accepted < 2);
+                        if was_miss {
                             draft_window = base_draft_window;
-                        } else if accepted >= 12 {
-                            draft_window = draft_window.max(31.min(max_draft));
+                            draft_misses += 1;
+                            if draft_misses >= 2 {
+                                draft_cooldown = 16;
+                                draft_misses = 0;
+                            }
+                        } else {
+                            draft_misses = 0;
+                            if accepted < 4 {
+                                draft_window = base_draft_window;
+                            } else if accepted >= 12 {
+                                draft_window = draft_window.max(31.min(max_draft));
+                            }
                         }
                     }
                     draft.clear();
-                    if speculate && draft_cooldown == 0 && accepted >= 1 {
-                        let maximum = draft_window
-                            .min(output_limit.saturating_sub(index + 2) as usize)
-                            .min((context_size as usize).saturating_sub(position as usize + 1));
-                        draft = self.draft_history.as_ref().unwrap().propose(
-                            &verified_tokens[..verified_tokens.len() - 1],
-                            token,
-                            maximum,
-                        );
+                    draft_from_model = false;
+                    let remaining_limit = output_limit.saturating_sub(index + 2) as usize;
+                    let remaining_ctx = (context_size as usize).saturating_sub(position as usize + 1);
+                    if speculate && remaining_limit > 0 && remaining_ctx > 0 {
+                        let ngram_max = draft_window.min(remaining_limit).min(remaining_ctx);
+                        let ngram_draft = if draft_cooldown == 0 && accepted >= 1 {
+                            self.draft_history.as_ref().map_or_else(Vec::new, |history| {
+                                history.propose(
+                                    &verified_tokens[..verified_tokens.len() - 1],
+                                    token,
+                                    ngram_max,
+                                )
+                            })
+                        } else {
+                            Vec::new()
+                        };
+                        if !ngram_draft.is_empty()
+                            && (self.draft_session.is_none() || ngram_draft.len() >= 4)
+                        {
+                            draft = ngram_draft;
+                            draft_from_model = false;
+                        } else if let Some(ds) = self.draft_session.as_mut() {
+                            let model_max = ds.window.min(remaining_limit).min(remaining_ctx);
+                            draft = ds.propose(
+                                &verified_tokens[..verified_tokens.len() - 1],
+                                token,
+                                model_max,
+                                &vocab,
+                            );
+                            draft_from_model = !draft.is_empty();
+                        }
                     }
                     self.decode_generation_tokens(token, &draft, position)?;
                     position += 1;
@@ -2353,15 +2598,38 @@ impl Session<'_> {
                     logits_index = if draft.is_empty() { -1 } else { 0 };
                     continue;
                 }
-                if speculate && draft_cooldown == 0 {
-                    let maximum = draft_window
-                        .min(output_limit.saturating_sub(index + 2) as usize)
-                        .min((context_size as usize).saturating_sub(position as usize + 1));
-                    draft = self.draft_history.as_ref().unwrap().propose(
-                        &verified_tokens[..verified_tokens.len() - 1],
-                        token,
-                        maximum,
-                    );
+                draft_from_model = false;
+                let remaining_limit = output_limit.saturating_sub(index + 2) as usize;
+                let remaining_ctx = (context_size as usize).saturating_sub(position as usize + 1);
+                if speculate && remaining_limit > 0 && remaining_ctx > 0 {
+                    let ngram_draft = if draft_cooldown == 0 {
+                        let ngram_max = draft_window.min(remaining_limit).min(remaining_ctx);
+                        self.draft_history.as_ref().map_or_else(Vec::new, |history| {
+                            history.propose(
+                                &verified_tokens[..verified_tokens.len() - 1],
+                                token,
+                                ngram_max,
+                            )
+                        })
+                    } else {
+                        draft_cooldown = draft_cooldown.saturating_sub(1);
+                        Vec::new()
+                    };
+                    if !ngram_draft.is_empty()
+                        && (self.draft_session.is_none() || ngram_draft.len() >= 4)
+                    {
+                        draft = ngram_draft;
+                        draft_from_model = false;
+                    } else if let Some(ds) = self.draft_session.as_mut() {
+                        let model_max = ds.window.min(remaining_limit).min(remaining_ctx);
+                        draft = ds.propose(
+                            &verified_tokens[..verified_tokens.len() - 1],
+                            token,
+                            model_max,
+                            &vocab,
+                        );
+                        draft_from_model = !draft.is_empty();
+                    }
                 } else {
                     draft_cooldown = draft_cooldown.saturating_sub(1);
                 }

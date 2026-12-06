@@ -128,6 +128,7 @@ fn resident_config(mut config: ServeConfig) -> Result<ServeConfig, String> {
     config.ollama_dir = store.map(|path| std::fs::canonicalize(&path).unwrap_or(path));
     config.model = canonical(&config.model)?;
     config.projector = config.projector.as_deref().map(canonical).transpose()?;
+    config.draft_model = config.draft_model.as_deref().map(canonical).transpose()?;
     Ok(config)
 }
 
@@ -140,6 +141,7 @@ fn same_resident(left: &ServeConfig, right: &ServeConfig) -> bool {
         model_id: _,
         ollama_dir,
         projector,
+        draft_model,
         chat_template,
         // Terminal display/request policy does not change resident model state.
         chat_tokens: _,
@@ -165,6 +167,7 @@ fn same_resident(left: &ServeConfig, right: &ServeConfig) -> bool {
     model == &right.model
         && ollama_dir == &right.ollama_dir
         && projector == &right.projector
+        && draft_model == &right.draft_model
         && chat_template == &right.chat_template
         && definition == &right.definition
         && prompt_cache == &right.prompt_cache

@@ -186,6 +186,11 @@ pub(crate) fn resolve_model(config: &mut ServeConfig) -> Result<(), String> {
 pub(crate) fn resolve_model_metadata(config: &mut ServeConfig) -> Result<(), String> {
     let input_is_file = config.model.is_file();
     let resolved = crate::models::resolve(&config.model, config.ollama_dir.as_deref())?;
+    if let Some(draft) = config.draft_model.clone() {
+        let resolved_draft = crate::models::resolve(&draft, config.ollama_dir.as_deref())
+            .map_err(|error| format!("draft model: {error}"))?;
+        config.draft_model = Some(resolved_draft.model);
+    }
     apply_model_metadata(
         config,
         resolved,

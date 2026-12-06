@@ -295,6 +295,7 @@ MODEL & SPEED
   -or PATH      Store: this > OLLAMA_MODELS > HOME/.ollama/models
   -pr PATH      Vision projector GGUF
                         Overrides the projector discovered in an Ollama store
+  -dl NAME|FILE Draft model for lossless speculative decoding (same vocab family)
       -ce NAME
                         auto (default), native, plain, or a built-in format
                         Examples: chatml, llama3, gemma, gemma4, phi3, mistral-v7

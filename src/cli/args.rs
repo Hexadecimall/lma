@@ -199,6 +199,7 @@ fn short_flags(command: Command) -> &'static [(&'static str, &'static str, bool)
             ("-mh", "--ubatch-size", true),
             ("-f", "--flash-attn", true),
             ("-pr", "--projector", true),
+            ("-dl", "--draft-model", true),
             ("-ce", "--chat-template", true),
             ("-pe", "--prompt-cache", false),
             ("-n", "--no-prompt-cache", false),
@@ -332,7 +333,7 @@ mod tests {
         let families: &[(&[Command], &str, &str)] = &[
             (
                 &[Serve, Chat, Launch],
-                "m:model p:path o:ollama or:ollama-dir c:ctx-size t:threads ts:tokens g:gpu b:batch-size mh:ubatch-size f:flash-attn pr:projector ce:chat-template k:kv-cache mk:memory-fallback e:expert-cache-mib a:api ct:client ht:host pt:port ay:api-key tt:target",
+                "m:model p:path o:ollama or:ollama-dir c:ctx-size t:threads ts:tokens g:gpu b:batch-size mh:ubatch-size f:flash-attn pr:projector dl:draft-model ce:chat-template k:kv-cache mk:memory-fallback e:expert-cache-mib a:api ct:client ht:host pt:port ay:api-key tt:target",
                 "pe:prompt-cache n:no-prompt-cache i:interactive",
             ),
             (&[Stop], "m:model ht:host p:port a:api-key", ""),
