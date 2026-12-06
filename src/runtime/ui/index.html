@@ -11,11 +11,12 @@
     </head>
     <body>
         <a class="skip-link" href="#prompt">Skip to composer</a>
-        <div class="app">
+        <div id="app" class="app">
             <aside id="sidebar" class="sidebar" aria-label="Conversations">
                 <div class="brand-row">
                     <div class="brand">
-                        <span class="brand-mark" aria-hidden="true">λ</span>lma
+                        <span class="brand-dot" aria-hidden="true"></span>
+                        <span class="brand-name">lma</span>
                     </div>
                     <button
                         id="close-sidebar"
@@ -27,10 +28,25 @@
                     </button>
                 </div>
                 <button id="new-chat" class="new-chat" type="button">
-                    <span aria-hidden="true">＋</span> New conversation
+                    <span class="new-chat-plus" aria-hidden="true">＋</span>
+                    <span>New Chat</span>
+                    <kbd class="new-chat-kbd" aria-hidden="true">⌘K</kbd>
                 </button>
+                <div class="sidebar-search-wrap">
+                    <label class="sr-only" for="chat-search"
+                        >Search conversations</label
+                    >
+                    <input
+                        id="chat-search"
+                        class="sidebar-search"
+                        type="search"
+                        placeholder="Search chats…"
+                        autocomplete="off"
+                    />
+                </div>
                 <div class="section-label">
-                    Conversations <span id="chat-count">0</span>
+                    <span>Threads</span>
+                    <span id="chat-count">0</span>
                 </div>
                 <nav
                     id="conversation-list"
@@ -60,277 +76,454 @@
                 aria-label="Close conversations"
                 hidden
             ></button>
-            <main class="workspace">
-                <header class="topbar">
-                    <button
-                        id="open-sidebar"
-                        class="icon-button mobile-only"
-                        type="button"
-                        aria-label="Open conversations"
-                        aria-controls="sidebar"
-                        aria-expanded="false"
-                    >
-                        Conversations
-                    </button>
-                    <div class="model-toolbar">
-                        <span
-                            id="status-dot"
-                            class="status-dot"
-                            aria-hidden="true"
-                        ></span>
-                        <button
-                            id="model-selector"
-                            class="model-selector"
-                            type="button"
-                            aria-label="Select model"
-                            aria-haspopup="dialog"
-                            hidden
-                        >
-                            <span id="desktop-model-name">Select model</span
-                            ><span class="chevron" aria-hidden="true">⌄</span>
-                        </button>
-                        <span id="model-status" role="status">Connecting…</span>
-                        <select
-                            id="web-model-select"
-                            class="web-model-select"
-                            aria-label="Choose model"
-                            hidden
-                        ></select>
-                    </div>
-                    <div class="header-actions">
-                        <button
-                            id="theme-toggle"
-                            class="icon-button"
-                            type="button"
-                            aria-label="Switch to light theme"
-                            title="Switch to light theme"
-                        >
-                            Theme
-                        </button>
-                        <button
-                            id="refresh-model"
-                            class="icon-button"
-                            type="button"
-                            aria-label="Reconnect"
-                            title="Reconnect"
-                        >
-                            Reconnect
-                        </button>
-                        <button
-                            id="open-export"
-                            class="icon-button"
-                            type="button"
-                            aria-label="Export conversation"
-                            title="Export conversation"
-                        >
-                            Export
-                        </button>
-                    </div>
-                </header>
-                <div class="conversation-bar">
-                    <h1 id="conversation-title">New conversation</h1>
-                    <span id="mode-badge" class="badge">CHAT</span>
-                </div>
-                <div
-                    id="connection-error"
-                    class="connection-error"
-                    role="status"
-                    hidden
-                ></div>
-                <section
-                    id="chat-scroll"
-                    class="chat-scroll"
-                    aria-label="Conversation messages"
-                    tabindex="0"
-                >
-                    <div id="welcome" class="welcome">
-                        <div class="empty-mark" aria-hidden="true">λ</div>
-                        <h2 id="empty-title">New conversation</h2>
-                        <button
-                            id="empty-load"
-                            class="primary-button"
-                            type="button"
-                            hidden
-                        >
-                            Select a model
-                        </button>
-                        <div id="starters" class="starter-grid">
+            <div class="main-shell">
+                <main id="workspace" class="workspace is-empty">
+                    <header class="topbar">
+                        <div class="topbar-left">
                             <button
-                                class="starter"
+                                id="toggle-sidebar"
+                                class="icon-button desktop-only"
                                 type="button"
-                                data-prompt="Help me implement the following.\n\n"
+                                aria-label="Toggle sidebar"
+                                title="Toggle sidebar"
+                                aria-expanded="true"
                             >
-                                <span class="starter-icon" aria-hidden="true"
-                                    >＋</span
-                                >
-                                <span class="starter-copy">
-                                    <span class="starter-title">Build</span>
-                                    <span class="starter-sub"
-                                        >Write or refactor code</span
-                                    >
-                                </span>
+                                Sidebar
                             </button>
                             <button
-                                class="starter"
+                                id="open-sidebar"
+                                class="icon-button mobile-only"
                                 type="button"
-                                data-prompt="Review this code for correctness, edge cases, and security.\n\n"
+                                aria-label="Open conversations"
+                                aria-controls="sidebar"
+                                aria-expanded="false"
                             >
-                                <span class="starter-icon" aria-hidden="true"
-                                    >⌕</span
-                                >
-                                <span class="starter-copy">
-                                    <span class="starter-title">Review</span>
-                                    <span class="starter-sub"
-                                        >Audit bugs &amp; edge cases</span
-                                    >
-                                </span>
+                                Conversations
                             </button>
-                            <button
-                                class="starter"
-                                type="button"
-                                data-prompt="Explain how this code works.\n\n"
-                            >
-                                <span class="starter-icon" aria-hidden="true"
-                                    >≋</span
-                                >
-                                <span class="starter-copy">
-                                    <span class="starter-title">Explain</span>
-                                    <span class="starter-sub"
-                                        >Break down complex logic</span
-                                    >
-                                </span>
-                            </button>
-                            <button
-                                class="starter"
-                                type="button"
-                                data-prompt="Help me diagnose and fix this bug.\n\n"
-                            >
-                                <span class="starter-icon" aria-hidden="true"
-                                    >⚡</span
-                                >
-                                <span class="starter-copy">
-                                    <span class="starter-title">Debug</span>
-                                    <span class="starter-sub"
-                                        >Trace errors &amp; root causes</span
-                                    >
-                                </span>
-                            </button>
-                        </div>
-                    </div>
-                    <div id="messages" class="messages"></div>
-                </section>
-                <div class="composer-region">
-                    <button
-                        id="jump-bottom"
-                        class="jump-bottom quiet-button"
-                        type="button"
-                        hidden
-                    >
-                        ↓ Latest messages
-                    </button>
-                    <div
-                        id="request-error"
-                        class="error-panel"
-                        role="alert"
-                        hidden
-                    >
-                        <div>
-                            <strong id="error-title">Request failed</strong>
-                            <p id="error-detail"></p>
-                        </div>
-                        <button
-                            id="retry-send"
-                            class="quiet-button"
-                            type="button"
-                        >
-                            Retry
-                        </button>
-                    </div>
-                    <div id="branch-notice" class="branch-notice" hidden></div>
-                    <form id="composer" class="composer">
-                        <label class="sr-only" for="prompt">Your message</label>
-                        <div
-                            id="attachments"
-                            class="attachments"
-                            aria-label="Attached images"
-                        ></div>
-                        <textarea
-                            id="prompt"
-                            rows="3"
-                            placeholder="Message…"
-                            spellcheck="false"
-                            aria-describedby="composer-hint"
-                        ></textarea>
-                        <div class="composer-toolbar">
-                            <div class="composer-tools">
-                                <button
-                                    id="attach-button"
-                                    class="icon-button"
-                                    type="button"
-                                    aria-label="Attach images"
-                                >
-                                    Attach images
-                                </button>
-                                <input
-                                    id="image-input"
-                                    type="file"
-                                    accept="image/png,image/jpeg"
-                                    multiple
-                                    hidden
-                                />
-                                <button
-                                    id="composer-settings"
-                                    class="quiet-button composer-settings"
-                                    type="button"
-                                    aria-label="Generation settings"
-                                >
-                                    Chat <span aria-hidden="true">⌄</span>
-                                </button>
+                            <div class="model-toolbar">
                                 <span
-                                    id="attachment-status"
-                                    class="muted"
-                                    role="status"
+                                    id="status-dot"
+                                    class="status-dot"
+                                    aria-hidden="true"
                                 ></span>
-                            </div>
-                            <div class="send-tools">
-                                <span id="request-progress" role="status" hidden
-                                    ><span
-                                        class="spinner"
-                                        aria-hidden="true"
-                                    ></span
-                                    ><span class="sr-only">Generating…</span
-                                    ><span id="elapsed" aria-hidden="true"
-                                        >0.0s</span
-                                    ></span
-                                >
                                 <button
-                                    id="stop"
-                                    class="stop-button icon-button"
+                                    id="model-selector"
+                                    class="model-selector"
                                     type="button"
-                                    aria-label="Stop generation"
+                                    aria-label="Select model"
+                                    aria-haspopup="dialog"
                                     hidden
                                 >
-                                    Stop
+                                    <span id="desktop-model-name"
+                                        >Select model</span
+                                    ><span class="chevron" aria-hidden="true"
+                                        >⌄</span
+                                    >
+                                </button>
+                                <span id="model-status" role="status"
+                                    >Connecting…</span
+                                >
+                            </div>
+                        </div>
+                        <div class="conversation-bar">
+                            <h1 id="conversation-title">New conversation</h1>
+                            <span id="mode-badge" class="badge">CHAT</span>
+                        </div>
+                        <div class="header-actions">
+                            <button
+                                id="toggle-controls"
+                                class="icon-button"
+                                type="button"
+                                aria-label="Chat controls"
+                                title="Chat controls"
+                                aria-expanded="false"
+                            >
+                                Controls
+                            </button>
+                            <button
+                                id="theme-toggle"
+                                class="icon-button"
+                                type="button"
+                                aria-label="Switch to light theme"
+                                title="Switch to light theme"
+                            >
+                                Theme
+                            </button>
+                            <button
+                                id="refresh-model"
+                                class="icon-button"
+                                type="button"
+                                aria-label="Reconnect"
+                                title="Reconnect"
+                            >
+                                Reconnect
+                            </button>
+                            <button
+                                id="open-export"
+                                class="icon-button"
+                                type="button"
+                                aria-label="Export conversation"
+                                title="Export conversation"
+                            >
+                                Export
+                            </button>
+                        </div>
+                    </header>
+                    <div
+                        id="connection-error"
+                        class="connection-error"
+                        role="status"
+                        hidden
+                    ></div>
+                    <div class="stage">
+                        <section
+                            id="chat-scroll"
+                            class="chat-scroll"
+                            aria-label="Conversation messages"
+                            tabindex="0"
+                        >
+                            <div id="welcome" class="welcome">
+                                <h2 id="empty-title">New conversation</h2>
+                                <button
+                                    id="empty-load"
+                                    class="primary-button"
+                                    type="button"
+                                    hidden
+                                >
+                                    Select a model
+                                </button>
+                                <div id="starters" class="starter-grid">
+                                    <button
+                                        class="starter starter-tab active"
+                                        type="button"
+                                        data-category="create"
+                                        data-prompt="Help me implement the following.\n\n"
+                                    >
+                                        <span
+                                            class="starter-dot"
+                                            aria-hidden="true"
+                                            >✦</span
+                                        >Create
+                                    </button>
+                                    <button
+                                        class="starter starter-tab"
+                                        type="button"
+                                        data-category="explore"
+                                        data-prompt="Compare the tradeoffs and explain the best approach for:\n\n"
+                                    >
+                                        <span
+                                            class="starter-dot"
+                                            aria-hidden="true"
+                                            >◎</span
+                                        >Explore
+                                    </button>
+                                    <button
+                                        class="starter starter-tab"
+                                        type="button"
+                                        data-category="code"
+                                        data-prompt="Review this code for correctness, edge cases, and security.\n\n"
+                                    >
+                                        <span
+                                            class="starter-dot"
+                                            aria-hidden="true"
+                                            >⌘</span
+                                        >Code
+                                    </button>
+                                    <button
+                                        class="starter starter-tab"
+                                        type="button"
+                                        data-category="learn"
+                                        data-prompt="Explain how this works step by step:\n\n"
+                                    >
+                                        <span
+                                            class="starter-dot"
+                                            aria-hidden="true"
+                                            >≡</span
+                                        >Learn
+                                    </button>
+                                </div>
+                                <div
+                                    id="prompt-suggestions"
+                                    class="prompt-suggestions"
+                                ></div>
+                            </div>
+                            <div id="messages" class="messages"></div>
+                        </section>
+                        <div class="composer-region">
+                            <button
+                                id="jump-bottom"
+                                class="jump-bottom quiet-button"
+                                type="button"
+                                hidden
+                            >
+                                ↓ Latest messages
+                            </button>
+                            <div
+                                id="request-error"
+                                class="error-panel"
+                                role="alert"
+                                hidden
+                            >
+                                <div>
+                                    <strong id="error-title"
+                                        >Request failed</strong
+                                    >
+                                    <p id="error-detail"></p>
+                                </div>
+                                <button
+                                    id="retry-send"
+                                    class="quiet-button"
+                                    type="button"
+                                >
+                                    Retry
+                                </button>
+                            </div>
+                            <div
+                                id="branch-notice"
+                                class="branch-notice"
+                                hidden
+                            ></div>
+                            <form id="composer" class="composer">
+                                <label class="sr-only" for="prompt"
+                                    >Your message</label
+                                >
+                                <div
+                                    id="attachments"
+                                    class="attachments"
+                                    aria-label="Attached images"
+                                ></div>
+                                <textarea
+                                    id="prompt"
+                                    rows="2"
+                                    placeholder="Message…"
+                                    spellcheck="false"
+                                    aria-describedby="composer-hint"
+                                ></textarea>
+                                <div class="composer-toolbar">
+                                    <div class="composer-tools">
+                                        <button
+                                            id="attach-button"
+                                            class="icon-button"
+                                            type="button"
+                                            aria-label="Attach images"
+                                        >
+                                            Attach images
+                                        </button>
+                                        <input
+                                            id="image-input"
+                                            type="file"
+                                            accept="image/png,image/jpeg"
+                                            multiple
+                                            hidden
+                                        />
+                                        <select
+                                            id="web-model-select"
+                                            class="web-model-select"
+                                            aria-label="Choose model"
+                                            hidden
+                                        ></select>
+                                        <button
+                                            id="quick-coding"
+                                            class="pill-toggle"
+                                            type="button"
+                                            aria-pressed="false"
+                                            title="Toggle coding system preset"
+                                        >
+                                            Code
+                                        </button>
+                                        <button
+                                            id="composer-settings"
+                                            class="quiet-button composer-settings"
+                                            type="button"
+                                            aria-label="Generation settings"
+                                        >
+                                            Chat · 2048
+                                        </button>
+                                        <span
+                                            id="attachment-status"
+                                            class="muted"
+                                            role="status"
+                                        ></span>
+                                    </div>
+                                    <div class="send-tools">
+                                        <span
+                                            id="draft-tokens"
+                                            class="draft-tokens"
+                                            hidden
+                                        ></span>
+                                        <span
+                                            id="request-progress"
+                                            role="status"
+                                            hidden
+                                            ><span
+                                                class="spinner"
+                                                aria-hidden="true"
+                                            ></span
+                                            ><span class="sr-only"
+                                                >Generating…</span
+                                            ><span
+                                                id="elapsed"
+                                                aria-hidden="true"
+                                                >0.0s</span
+                                            ></span
+                                        >
+                                        <button
+                                            id="stop"
+                                            class="stop-button icon-button"
+                                            type="button"
+                                            aria-label="Stop generation"
+                                            hidden
+                                        >
+                                            Stop
+                                        </button>
+                                        <button
+                                            id="send"
+                                            class="primary-button icon-button"
+                                            type="submit"
+                                            aria-label="Send message"
+                                        >
+                                            Send
+                                        </button>
+                                    </div>
+                                </div>
+                            </form>
+                            <div class="composer-meta">
+                                <span id="composer-hint" title="Send message"
+                                    ><kbd id="send-shortcut">Enter</kbd> send ·
+                                    <kbd>Shift+Enter</kbd> newline</span
+                                >
+                            </div>
+                        </div>
+                    </div>
+                </main>
+                <aside
+                    id="controls-drawer"
+                    class="controls-drawer"
+                    aria-label="Chat controls"
+                    hidden
+                >
+                    <div class="controls-header">
+                        <h2>Chat Controls</h2>
+                        <button
+                            id="close-controls"
+                            class="icon-button"
+                            type="button"
+                            aria-label="Close chat controls"
+                        >
+                            Close
+                        </button>
+                    </div>
+                    <div class="controls-body">
+                        <div class="control-group">
+                            <label for="drawer-mode">Mode</label>
+                            <select id="drawer-mode">
+                                <option value="chat">Chat</option>
+                                <option value="raw">Raw completion</option>
+                            </select>
+                        </div>
+                        <div class="control-group">
+                            <label for="drawer-system">System Prompt</label>
+                            <textarea
+                                id="drawer-system"
+                                rows="4"
+                                placeholder="Optional instructions…"
+                            ></textarea>
+                        </div>
+                        <div class="control-group">
+                            <div class="control-row">
+                                <label for="drawer-temp">Temperature</label>
+                                <span
+                                    id="drawer-temp-val"
+                                    class="control-val"
+                                    >0.8</span
+                                >
+                            </div>
+                            <input
+                                id="drawer-temp"
+                                type="range"
+                                min="0"
+                                max="2"
+                                step="0.05"
+                                value="0.8"
+                            />
+                        </div>
+                        <div class="control-group">
+                            <div class="control-row">
+                                <label for="drawer-top-p">Top P</label>
+                                <span
+                                    id="drawer-top-p-val"
+                                    class="control-val"
+                                    >0.95</span
+                                >
+                            </div>
+                            <input
+                                id="drawer-top-p"
+                                type="range"
+                                min="0.05"
+                                max="1"
+                                step="0.05"
+                                value="0.95"
+                            />
+                        </div>
+                        <div class="control-group">
+                            <div class="control-row">
+                                <label for="drawer-max-tokens"
+                                    >Max Tokens</label
+                                >
+                                <span
+                                    id="drawer-max-val"
+                                    class="control-val"
+                                    >2048</span
+                                >
+                            </div>
+                            <input
+                                id="drawer-max-tokens"
+                                type="number"
+                                min="1"
+                                max="4294967295"
+                                step="1"
+                                value="2048"
+                            />
+                            <div class="preset-row">
+                                <button
+                                    class="preset-chip"
+                                    type="button"
+                                    data-max-tokens="256"
+                                >
+                                    256
                                 </button>
                                 <button
-                                    id="send"
-                                    class="primary-button icon-button"
-                                    type="submit"
-                                    aria-label="Send message"
+                                    class="preset-chip"
+                                    type="button"
+                                    data-max-tokens="1024"
                                 >
-                                    Send
+                                    1k
+                                </button>
+                                <button
+                                    class="preset-chip"
+                                    type="button"
+                                    data-max-tokens="2048"
+                                >
+                                    2k
+                                </button>
+                                <button
+                                    class="preset-chip"
+                                    type="button"
+                                    data-max-tokens="4096"
+                                >
+                                    4k
                                 </button>
                             </div>
                         </div>
-                    </form>
-                    <div class="composer-meta">
-                        <span id="composer-hint" title="Send message"
-                            ><kbd id="send-shortcut">Enter</kbd> send ·
-                            <kbd>Shift+Enter</kbd> newline</span
-                        >
+                        <div class="control-group">
+                            <label class="checkbox-label" for="drawer-coding"
+                                ><input id="drawer-coding" type="checkbox" />
+                                Coding preset</label
+                            >
+                        </div>
                     </div>
-                </div>
-            </main>
+                </aside>
+            </div>
         </div>
         <dialog
             id="model-dialog"

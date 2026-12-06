@@ -495,6 +495,8 @@ const ICONS = {
   stop: "M6 6h12v12H6z",
   sun: "M12 4V2m0 20v-2m8-8h2M2 12h2m13.66-5.66 1.41-1.41M4.93 19.07l1.41-1.41m0-11.32L4.93 4.93m14.14 14.14-1.41-1.41M16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0Z",
   moon: "M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79Z",
+  sliders: "M4 21v-7m0-4V3m8 18v-9m0-4V3m8 18v-5m0-4V3M2 14h4m4-6h4m4 8h4",
+  Branch: "M6 3v12 M18 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6z M6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6z M18 9a9 9 0 0 1-9 9",
 };
 function decorateIcon(node, name, label = node.textContent) {
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -939,6 +941,9 @@ function startUI() {
     model: "",
     webModels: [],
     lightTheme: false,
+    sidebarCollapsed: false,
+    controlsOpen: false,
+    promptCategory: "create",
     ready: false,
     checking: false,
     active: null,
@@ -979,6 +984,7 @@ function startUI() {
       settings: { ...settings },
       error: null,
       branch: "",
+      pinned: false,
     };
     state.conversations.unshift(c);
     state.current = c.id;
@@ -1000,7 +1006,6 @@ function startUI() {
     const select = $("web-model-select");
     if (transport.desktop || state.webModels.length <= 1) {
       select.hidden = true;
-      if (!transport.desktop) $("model-status").classList.remove("sr-only");
       return;
     }
     select.replaceChildren();
@@ -1011,7 +1016,6 @@ function startUI() {
     }
     select.value = state.model;
     select.hidden = false;
-    $("model-status").classList.add("sr-only");
   }
 
   async function checkConnection() {
@@ -1477,7 +1481,7 @@ function startUI() {
         (sum, line) => sum + Math.max(1, Math.ceil(line.length / columns)),
         0,
       );
-    input.rows = Math.min(9, Math.max(3, rows));
+    $("prompt").rows = Math.min(9, Math.max(2, rows));
   }
   function updateControls() {
     const c = current();
@@ -1501,6 +1505,10 @@ function startUI() {
     $("image-input").disabled = $("attach-button").disabled;
     for (const id of ["new-chat", "open-export", "composer-settings"])
       $(id).disabled = busy;
+    $("quick-coding").disabled = busy || c.settings.mode === "raw";
+    $("quick-coding").setAttribute("aria-pressed", String(Boolean(c.settings.coding)));
+    $("quick-coding").classList[c.settings.coding ? "add" : "remove"]("active");
+    syncControlsDrawer();
     $("open-settings").disabled = Boolean(
       state.active || state.preparing || state.modelBusy,
     );
@@ -1536,12 +1544,12 @@ function startUI() {
       ? "Loading model…"
       : transport.desktop && !state.ready
         ? "Choose your model"
-        : "New conversation";
+        : "What can I help with?";
     $("starters").hidden = transport.desktop && !state.ready;
     $("composer-settings").textContent =
       c.settings.mode === "raw"
-        ? `Raw · ${c.settings.max_tokens} ⌄`
-        : `Chat · ${c.settings.max_tokens} ⌄`;
+        ? `Raw · ${c.settings.max_tokens}`
+        : `Chat · ${c.settings.max_tokens}`;
     document
       .querySelectorAll(
         ".conversation-select, .delete-chat, .branch-button, .attachment-remove, .starter",
@@ -1555,6 +1563,10 @@ function startUI() {
       : c.attachments.length
         ? `${c.attachments.length} image${c.attachments.length === 1 ? "" : "s"}`
         : "";
+    const draftLen = c.draft.trim().length;
+    $("draft-tokens").hidden = draftLen < 12 || Boolean(state.active);
+    if (draftLen >= 12)
+      $("draft-tokens").textContent = `~${Math.max(1, Math.round(draftLen / 4))} tok`;
     $("mode-badge").textContent = c.settings.mode === "raw" ? "RAW" : "CHAT";
     $("mode-badge").title =
       c.settings.mode === "raw"
@@ -1568,55 +1580,173 @@ function startUI() {
     $("branch-notice").hidden = !c.branch;
     $("branch-notice").textContent = c.branch;
   }
-  function renderSidebar() {
-    $("conversation-list").replaceChildren();
-    $("chat-count").textContent = String(state.conversations.length);
-    for (const c of state.conversations) {
-      const row = element(
-        "div",
-        `conversation-item${c.id === state.current ? " active" : ""}`,
-      );
-      const select = button(
-        "",
+  function syncControlsDrawer() {
+    const c = current();
+    if (!c) return;
+    const s = c.settings;
+    const busy = locked();
+    const raw = s.mode === "raw";
+    $("drawer-mode").value = s.mode;
+    $("drawer-mode").disabled = busy;
+    $("drawer-system").value = s.system;
+    $("drawer-system").disabled = busy || raw;
+    $("drawer-temp").value = String(s.temperature);
+    $("drawer-temp").disabled = busy;
+    $("drawer-temp-val").textContent = Number(s.temperature).toFixed(2).replace(/0$/, "");
+    $("drawer-top-p").value = String(s.top_p);
+    $("drawer-top-p").disabled = busy;
+    $("drawer-top-p-val").textContent = Number(s.top_p).toFixed(2).replace(/0$/, "");
+    $("drawer-max-tokens").value = String(s.max_tokens);
+    $("drawer-max-tokens").disabled = busy;
+    $("drawer-max-val").textContent = String(s.max_tokens);
+    $("drawer-coding").checked = Boolean(s.coding);
+    $("drawer-coding").disabled = busy || raw;
+    document.querySelectorAll(".preset-chip").forEach((chip) => {
+      chip.disabled = busy;
+      chip.classList[
+        Number(chip.dataset.maxTokens) === s.max_tokens ? "add" : "remove"
+      ]("active");
+    });
+  }
+  function setControlsOpen(open) {
+    state.controlsOpen = Boolean(open);
+    $("controls-drawer").hidden = !state.controlsOpen;
+    $("toggle-controls").setAttribute("aria-expanded", String(state.controlsOpen));
+    $("toggle-controls").classList[state.controlsOpen ? "add" : "remove"]("active");
+    if (state.controlsOpen) syncControlsDrawer();
+  }
+  const PROMPT_SUGGESTIONS = {
+    create: [
+      "Draft a clean architectural design doc for a local-first CLI tool",
+      "Write a crisp README with quickstart examples and troubleshooting",
+      "Create a reusable shell script template with strict error handling",
+      "Design a concise, high-signal changelog for a new software release",
+    ],
+    explore: [
+      "Compare SQLite vs DuckDB for local analytics workloads",
+      "What are the practical tradeoffs between Rust async runtimes?",
+      "How does speculative decoding accelerate local LLMs without losing quality?",
+      "Compare REST, gRPC, and SSE for streaming developer tools",
+    ],
+    code: [
+      "Review this function for race conditions, edge cases, and security",
+      "Refactor a complex nested loop into clean, idiomatic code",
+      "Write thorough unit tests covering boundary and failure cases",
+      "Help me diagnose and fix a subtle memory or performance bug",
+    ],
+    learn: [
+      "Explain how Metal unified memory works on Apple Silicon",
+      "Walk me through how transformer KV caching saves compute",
+      "Break down lock-free ring buffers step by step with diagrams",
+      "Explain Content Security Policy directives in plain English",
+    ],
+  };
+  function renderPromptSuggestions() {
+    const list = $("prompt-suggestions");
+    const items =
+      PROMPT_SUGGESTIONS[state.promptCategory] || PROMPT_SUGGESTIONS.create;
+    list.replaceChildren();
+    for (const text of items) {
+      const row = button(
+        text,
         () => {
           if (locked()) return;
-          modelIntent++;
-          syncDraft();
-          state.current = c.id;
-          render();
-          closeSidebar();
+          current().draft = text;
+          $("prompt").value = text;
+          resizeComposer();
+          updateControls();
           $("prompt").focus();
         },
-        "conversation-select",
+        "suggestion-row",
       );
-      if (c.id === state.current) select.setAttribute("aria-current", "page");
-      select.title = c.title;
-      select.append(
-        element("span", "conversation-name", c.title),
-        element(
-          "span",
-          "conversation-subtitle",
-          `${c.settings.mode === "raw" ? "Raw" : "Chat"} · ${c.messages.filter((m) => m.role === "user").length} turns${c.draft ? " · draft" : ""}`,
-        ),
-      );
-      const remove = button(
-        "×",
-        () => {
-          if (locked() || !confirm(`Delete “${c.title}”?`)) return;
-          state.conversations = state.conversations.filter(
-            (item) => item.id !== c.id,
-          );
-          if (!state.conversations.length) createConversation();
-          else if (state.current === c.id)
-            state.current = state.conversations[0].id;
-          render();
-        },
-        "delete-chat",
-      );
-      remove.setAttribute("aria-label", `Delete ${c.title}`);
-      row.append(select, remove);
-      $("conversation-list").append(row);
+      list.append(row);
     }
+    document.querySelectorAll(".starter-tab").forEach((tab) => {
+      const active = tab.dataset.category === state.promptCategory;
+      tab.classList[active ? "add" : "remove"]("active");
+      tab.setAttribute("aria-pressed", String(active));
+    });
+  }
+  function renderSidebar() {
+    const list = $("conversation-list");
+    list.replaceChildren();
+    $("chat-count").textContent = String(state.conversations.length);
+    const query = $("chat-search").value.trim().toLowerCase();
+    const filtered = state.conversations.filter(
+      (c) =>
+        !query ||
+        c.title.toLowerCase().includes(query) ||
+        c.messages.some((m) => m.content.toLowerCase().includes(query)),
+    );
+    const pinned = filtered.filter((c) => c.pinned);
+    const recent = filtered.filter((c) => !c.pinned);
+    const appendGroup = (label, items) => {
+      if (!items.length) return;
+      if (pinned.length)
+        list.append(element("div", "thread-group-label", label));
+      for (const c of items) {
+        const row = element(
+          "div",
+          `conversation-item${c.id === state.current ? " active" : ""}${c.pinned ? " pinned" : ""}`,
+        );
+        const select = button(
+          "",
+          () => {
+            if (locked()) return;
+            modelIntent++;
+            syncDraft();
+            state.current = c.id;
+            render();
+            closeSidebar();
+            $("prompt").focus();
+          },
+          "conversation-select",
+        );
+        if (c.id === state.current) select.setAttribute("aria-current", "page");
+        select.title = c.title;
+        select.append(
+          element("span", "conversation-name", c.title),
+          element(
+            "span",
+            "conversation-subtitle",
+            `${c.settings.mode === "raw" ? "Raw" : "Chat"} · ${c.messages.filter((m) => m.role === "user").length} turns${c.draft ? " · draft" : ""}`,
+          ),
+        );
+        const pin = button(
+          c.pinned ? "★" : "☆",
+          () => {
+            if (locked()) return;
+            c.pinned = !c.pinned;
+            renderSidebar();
+          },
+          "pin-chat",
+        );
+        pin.setAttribute(
+          "aria-label",
+          `${c.pinned ? "Unpin" : "Pin"} ${c.title}`,
+        );
+        pin.title = c.pinned ? "Unpin" : "Pin";
+        const remove = button(
+          "×",
+          () => {
+            if (locked() || !confirm(`Delete “${c.title}”?`)) return;
+            state.conversations = state.conversations.filter(
+              (item) => item.id !== c.id,
+            );
+            if (!state.conversations.length) createConversation();
+            else if (state.current === c.id)
+              state.current = state.conversations[0].id;
+            render();
+          },
+          "delete-chat",
+        );
+        remove.setAttribute("aria-label", `Delete ${c.title}`);
+        row.append(select, pin, remove);
+        list.append(row);
+      }
+    };
+    appendGroup("Pinned", pinned);
+    appendGroup("Recent", recent);
   }
   function imageFigure(image, remove) {
     const figure = element("figure", "attachment");
@@ -1654,8 +1784,12 @@ function startUI() {
     );
     const heading = element("div", "message-heading");
     heading.append(
-      element("span", "avatar", message.role === "user" ? "Y" : "λ"),
-      element("span", "", message.role === "user" ? "You" : "lma"),
+      element("span", "avatar", message.role === "user" ? "Y" : ""),
+      element(
+        "span",
+        "",
+        message.role === "user" ? "You" : message.model || "lma",
+      ),
     );
     if (message.mode === "raw")
       heading.append(element("span", "message-mode", "raw completion"));
@@ -1685,10 +1819,19 @@ function startUI() {
             "quiet-button branch-button",
           ),
         );
+      if (message.role === "assistant") {
+        footer.append(
+          button(
+            "Branch",
+            () => forkAfter(index),
+            "quiet-button fork-button",
+          ),
+        );
+      }
       if (
         message.role === "assistant" &&
         index === current().messages.length - 1
-      )
+      ) {
         footer.append(
           button(
             "Regenerate",
@@ -1696,6 +1839,21 @@ function startUI() {
             "quiet-button branch-button",
           ),
         );
+        if (message.finish === "length" && current().settings.mode === "chat") {
+          footer.append(
+            button(
+              "Continue",
+              () => {
+                if (locked() || state.checking) return;
+                current().draft = "Continue";
+                $("prompt").value = "Continue";
+                send();
+              },
+              "quiet-button branch-button continue-button",
+            ),
+          );
+        }
+      }
       if (message.role === "assistant") {
         const stats = [`${(message.elapsed / 1000).toFixed(1)}s`];
         if (Number.isFinite(message.ttft) && message.ttft >= 0) {
@@ -1736,7 +1894,9 @@ function startUI() {
     c.messages.forEach((message, index) =>
       messages.append(messageNode(message, index)),
     );
-    $("welcome").hidden = c.messages.length > 0 || Boolean(state.active);
+    const isEmpty = c.messages.length === 0 && !state.active;
+    $("welcome").hidden = !isEmpty;
+    $("workspace").classList[isEmpty ? "add" : "remove"]("is-empty");
     if (state.active?.conversation === c.id) {
       messages.append(messageNode(state.active.user, c.messages.length, true));
       const note = element("div", "pending-note");
@@ -1786,7 +1946,10 @@ function startUI() {
     const node = element("article", "message assistant streaming");
     node.setAttribute("aria-label", "Model response");
     const heading = element("div", "message-heading");
-    heading.append(element("span", "avatar", "λ"), element("span", "", "lma"));
+    heading.append(
+      element("span", "avatar", ""),
+      element("span", "", state.model || "lma"),
+    );
     if (mode === "raw")
       heading.append(element("span", "message-mode", "raw completion"));
     heading.append(element("span", "message-mode streaming-badge", "streaming"));
@@ -2004,6 +2167,18 @@ function startUI() {
       if (state.current === c.id) render();
       $("prompt").focus();
     }
+  }
+  function forkAfter(index) {
+    if (locked() || state.checking) return;
+    syncDraft();
+    const original = current();
+    if (!original.messages[index]) return;
+    const branch = createConversation(original.settings);
+    branch.title = `${original.title.slice(0, 52)} · branch`;
+    branch.messages = original.messages.slice(0, index + 1);
+    branch.branch = `Branched from ${original.title}`;
+    render();
+    $("prompt").focus();
   }
   function branchAt(index, regenerate) {
     if (locked() || state.checking) return;
@@ -2330,7 +2505,105 @@ function startUI() {
     closeSidebar();
     openSettings();
   });
-  $("composer-settings").addEventListener("click", openSettings);
+  $("composer-settings").addEventListener("click", () =>
+    setControlsOpen(!state.controlsOpen),
+  );
+  $("toggle-controls").addEventListener("click", () =>
+    setControlsOpen(!state.controlsOpen),
+  );
+  $("close-controls").addEventListener("click", () => setControlsOpen(false));
+  $("toggle-sidebar").addEventListener("click", () => {
+    state.sidebarCollapsed = !state.sidebarCollapsed;
+    $("app").classList[state.sidebarCollapsed ? "add" : "remove"](
+      "sidebar-collapsed",
+    );
+    $("toggle-sidebar").setAttribute(
+      "aria-expanded",
+      String(!state.sidebarCollapsed),
+    );
+  });
+  $("chat-search").addEventListener("input", renderSidebar);
+  $("quick-coding").addEventListener("click", () => {
+    if (locked() || current().settings.mode === "raw") return;
+    current().settings = {
+      ...current().settings,
+      coding: !current().settings.coding,
+    };
+    updateControls();
+  });
+  $("drawer-mode").addEventListener("change", () => {
+    if (locked()) return;
+    const mode = $("drawer-mode").value;
+    const c = current();
+    if (mode === "raw" && c.attachments.length) {
+      toast("Remove attached images before switching to Raw completion.");
+      syncControlsDrawer();
+      return;
+    }
+    const next = { ...c.settings, mode };
+    if (mode !== c.settings.mode && c.messages.length) {
+      syncDraft();
+      const fresh = createConversation(next);
+      fresh.draft = c.draft;
+      fresh.attachments = [...c.attachments];
+      fresh.branch = `New ${mode === "raw" ? "raw completion" : "chat"}`;
+      render();
+    } else {
+      c.settings = next;
+      updateControls();
+    }
+  });
+  $("drawer-system").addEventListener("input", () => {
+    if (locked()) return;
+    current().settings = {
+      ...current().settings,
+      system: $("drawer-system").value,
+    };
+  });
+  $("drawer-temp").addEventListener("input", () => {
+    if (locked()) return;
+    const temperature = Number($("drawer-temp").value);
+    if (Number.isFinite(temperature) && temperature >= 0 && temperature <= 2) {
+      current().settings = { ...current().settings, temperature };
+      $("drawer-temp-val").textContent = temperature.toFixed(2).replace(/0$/, "");
+    }
+  });
+  $("drawer-top-p").addEventListener("input", () => {
+    if (locked()) return;
+    const top_p = Number($("drawer-top-p").value);
+    if (Number.isFinite(top_p) && top_p > 0 && top_p <= 1) {
+      current().settings = { ...current().settings, top_p };
+      $("drawer-top-p-val").textContent = top_p.toFixed(2).replace(/0$/, "");
+    }
+  });
+  $("drawer-max-tokens").addEventListener("change", () => {
+    if (locked()) return;
+    const n = Number($("drawer-max-tokens").value);
+    if (Number.isInteger(n) && n >= 1 && n <= 4294967295) {
+      current().settings = { ...current().settings, max_tokens: n };
+      updateControls();
+    } else {
+      syncControlsDrawer();
+    }
+  });
+  $("drawer-coding").addEventListener("change", () => {
+    if (locked()) return;
+    current().settings = {
+      ...current().settings,
+      coding: $("drawer-coding").checked,
+    };
+    updateControls();
+  });
+  document.querySelectorAll(".preset-chip").forEach((chip) =>
+    chip.addEventListener("click", () => {
+      if (locked()) return;
+      const n = Number(chip.dataset.maxTokens);
+      if (Number.isInteger(n) && n >= 1) {
+        current().settings = { ...current().settings, max_tokens: n };
+        updateControls();
+      }
+    }),
+  );
   $("model-selector").addEventListener("click", openModelPicker);
   $("empty-load").addEventListener("click", openModelPicker);
   $("close-model").addEventListener("click", () => {
@@ -2402,6 +2675,11 @@ function startUI() {
   document.querySelectorAll(".starter").forEach((node) =>
     node.addEventListener("click", () => {
       if (locked()) return;
+      if (node.dataset.category) {
+        state.promptCategory = node.dataset.category;
+        renderPromptSuggestions();
+        return;
+      }
       const prompt = node.dataset.prompt.replace(/\\n/g, "\n");
       current().draft = current().draft
         ? `${current().draft}\n\n${prompt}`
@@ -2432,6 +2710,9 @@ function startUI() {
   for (const [id, icon, label] of [
     ["close-sidebar", "close", "Close conversations"],
     ["open-sidebar", "menu", "Open conversations"],
+    ["toggle-sidebar", "menu", "Toggle sidebar"],
+    ["toggle-controls", "sliders", "Chat controls"],
+    ["close-controls", "close", "Close chat controls"],
     ["open-settings", "settings", "Settings"],
     ["theme-toggle", "sun", "Switch to light theme"],
     ["refresh-model", "Regenerate", "Reconnect"],
@@ -2449,6 +2730,7 @@ function startUI() {
   $("web-settings").hidden = transport.desktop;
   $("app-settings").hidden = !transport.desktop;
   modelSourceChanged();
+  renderPromptSuggestions();
   createConversation();
   render();
   const startupIntent = modelIntent;
