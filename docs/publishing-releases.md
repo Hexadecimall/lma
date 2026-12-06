@@ -12,10 +12,9 @@ they are not the CLI assets described below.
 - **No published releases currently:** the owner's authenticated `ghx api` releases
   query returned `[]` before this pipeline was added. Adding the workflow does not
   itself publish anything; this observation is not a live release-status check.
-- **The root `LICENSE` is currently empty and untracked.** The owner must supply
-  the correct license text and include it in the tagged commit. Do not invent a
-  license or publish until this is resolved. The workflow rejects missing,
-  zero-length, or whitespace-only root and llama.cpp licenses before any builds.
+- **Root license (`LICENSE`):** committed as MIT. The workflow still validates
+  that both root `LICENSE` and `vendor/llama-cpp-sys-2/llama.cpp/LICENSE` are
+  present and nonempty before starting any release builds.
 - The tag's root `Cargo.toml` must declare package `lma` with exactly the tag's
   version, without the `v`. For example, `v0.3.3` requires `version = "0.3.3"` in
   that commit. Version/lockfile updates are maintainer work, not workflow stamping.

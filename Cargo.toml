@@ -3,6 +3,7 @@ name = "lma"
 version = "0.3.8"
 edition = "2024"
 rust-version = "1.89"
+license = "MIT"
 # build.rs is a standalone release launcher, not a recursive Cargo build hook.
 build = false
 
