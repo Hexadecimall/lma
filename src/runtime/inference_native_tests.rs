@@ -81,6 +81,277 @@ fn set_reuse(engine: &mut LlamaEngine, enabled: bool) {
     });
 }
 
+#[test]
+#[ignore = "set LMA_TEST_TEXT_GGUF to tests/tiny_llama_fixture.py --noncausal output"]
+fn real_native_noncausal_model_rejects_generation_and_remains_usable_for_embeddings() {
+    let (model, model_id) = explicit_native_text_model();
+    let mut engine = LlamaEngine::load(ServeConfig {
+        model,
+        model_id,
+        context: 512,
+        batch: 128,
+        micro_batch: 16,
+        threads: 2,
+        gpu_layers: native_test_u32_env("LMA_TEST_TEXT_GPU_LAYERS", 0),
+        ..Default::default()
+    })
+    .expect("load the non-causal fixture");
+    engine.session.with_dependent(|_, session| {
+        assert!(!session.context.uses_causal_attention());
+    });
+    let error = engine
+        .generate(text_request(&"not an autoregressive prompt ".repeat(4)), &|| false)
+        .unwrap_err();
+    assert!(matches!(error, InferenceError::Invalid(message) if message.contains("non-causal")));
+    let result = engine
+        .embed(
+            EmbeddingRequest {
+                input: vec!["embedding request after rejected generation".into()],
+                truncate: false,
+            },
+            &|| false,
+        )
+        .unwrap();
+    assert_eq!(result.embeddings.len(), 1);
+    assert_eq!(result.embeddings[0].len(), 32);
+    assert!(result.embeddings[0].iter().all(|value| value.is_finite()));
+}
+
+#[test]
+#[ignore = "loads an explicitly selected ordinary-attention GGUF; CPU/Metal via LMA_TEST_TEXT_GPU_LAYERS"]
+fn real_native_completed_output_reuses_only_matching_evaluated_tokens() {
+    let (model, model_id) = explicit_native_text_model();
+    let mut engine = LlamaEngine::load(ServeConfig {
+        model,
+        model_id,
+        context: 512,
+        batch: 32,
+        micro_batch: 32,
+        threads: 2,
+        gpu_layers: native_test_u32_env("LMA_TEST_TEXT_GPU_LAYERS", 0),
+        memory_fallback: "error".into(),
+        flash: "off".into(),
+        ..Default::default()
+    })
+    .expect("load the explicitly selected fixture");
+    let mut first = text_request("fn sum(values: &[i64]) -> i64 {\n");
+    first.options.max_tokens = 16;
+    engine.session.with_dependent_mut(|_, session| {
+        assert!(session.reuse_prefix, "requires ordinary attention");
+        session.draft_history = None;
+    });
+    let prime = |engine: &mut LlamaEngine| {
+        engine.generate(first.clone(), &|| false).unwrap();
+        engine.session.with_dependent(|_, session| {
+            let evaluated = session.generated_token_trace.len() - 1;
+            assert!(evaluated > 0, "fixture must generate multiple tokens");
+            assert_eq!(
+                session.cached_output,
+                session.generated_token_trace[..evaluated]
+            );
+            assert_eq!(
+                session.context.kv_cache_seq_pos_max(0) as usize + 1,
+                session.cached_prompt.len() + evaluated
+            );
+            let ids = session.cached_prompt.iter().chain(&session.generated_token_trace);
+            let mut next = ids.map(|token| token.0).collect::<Vec<_>>();
+            next.push(session.cached_prompt[0].0);
+            (next, session.cached_prompt.len() + evaluated)
+        })
+    };
+    let (next, kept) = prime(&mut engine);
+    let mut continued = text_request("");
+    continued.prompt = Prompt::Tokens(next.clone());
+    let actual = engine.generate(continued.clone(), &|| false).unwrap();
+    engine.session.with_dependent(|_, session| {
+        assert_eq!(session.prefill_tokens_evaluated, next.len() - kept);
+    });
+
+    set_reuse(&mut engine, false);
+    let expected = engine.generate(continued, &|| false).unwrap();
+    assert_same_generation(&expected, &actual, "continuation vs full prefill");
+
+    set_reuse(&mut engine, true);
+    prime(&mut engine);
+    engine.discard_request_state();
+    engine.session.with_dependent(|_, session| {
+        assert!(session.cached_output.is_empty());
+        assert_eq!(
+            session.context.kv_cache_seq_pos_max(0) as usize + 1,
+            session.cached_prompt.len()
+        );
+    });
+}
+
+#[test]
+#[ignore = "loads an explicitly selected GGUF; CPU/Metal placement via LMA_TEST_TEXT_GPU_LAYERS"]
+fn real_native_speculative_tokens_match_reference_and_recover() {
+    let (model, model_id) = explicit_native_text_model();
+    let mut engine = LlamaEngine::load(ServeConfig {
+        model,
+        model_id,
+        context: 512,
+        batch: 32,
+        micro_batch: 32,
+        threads: 2,
+        gpu_layers: native_test_u32_env("LMA_TEST_TEXT_GPU_LAYERS", 0),
+        memory_fallback: "error".into(),
+        flash: "off".into(),
+        chat_template: "plain".into(),
+        ..Default::default()
+    })
+    .expect("load the explicitly selected fixture");
+    let prompt = "Return this code unchanged: int answer(int value) { return value + 1; }\n";
+    let mut saved_calls = 0;
+    for temperature in [0.0, 0.2, 0.8] {
+        let mut request = text_request(prompt);
+        request.options.max_tokens = 64;
+        request.options.temperature = temperature;
+        request.options.top_p = 0.9;
+        engine.session.with_dependent_mut(|_, session| {
+            session.reset();
+            session.draft_history = None;
+            session.generation_decode_calls = 0;
+        });
+        let expected = engine.generate(request.clone(), &|| false).unwrap();
+        let (reference_tokens, reference_calls) = engine.session.with_dependent(|_, session| {
+            (
+                session.generated_token_trace.clone(),
+                session.generation_decode_calls,
+            )
+        });
+        engine.session.with_dependent_mut(|_, session| {
+            session.reset();
+            session.draft_history = Some(Default::default());
+        });
+        for repeat in 0..2 {
+            engine
+                .session
+                .with_dependent_mut(|_, session| session.generation_decode_calls = 0);
+            let actual = engine.generate(request.clone(), &|| false).unwrap();
+            assert_generation_with_limit(&expected, &actual, 64, "speculative text/usage");
+            engine.session.with_dependent(|_, session| {
+                assert_eq!(
+                    reference_tokens, session.generated_token_trace,
+                    "temperature={temperature}, repeat={repeat}: exact native token IDs"
+                );
+                assert_eq!(
+                    session.cached_output.as_slice(),
+                    &reference_tokens[..reference_tokens.len().saturating_sub(1)],
+                    "checkpoint excludes the undelivered draft and unevaluated final token"
+                );
+                if repeat == 1 {
+                    saved_calls += reference_calls.saturating_sub(session.generation_decode_calls);
+                }
+            });
+        }
+        if reference_tokens.len() > 5 {
+            engine.session.with_dependent_mut(|loaded, session| {
+                session.reset();
+                let mut history = super::super::speculation::DraftHistory::default();
+                let mut poison = reference_tokens[..4].to_vec();
+                let wrong = LlamaToken((reference_tokens[4].0 + 1) % loaded.model.n_vocab());
+                poison.extend(std::iter::repeat_n(wrong, 7));
+                history.remember(&tokenize_text_prompt(&loaded.model, prompt), &poison);
+                session.draft_history = Some(history);
+                session.speculative_rejections = 0;
+            });
+            let actual = engine.generate(request.clone(), &|| false).unwrap();
+            assert_generation_with_limit(&expected, &actual, 64, "wrong draft correction");
+            engine.session.with_dependent(|_, session| {
+                assert_eq!(reference_tokens, session.generated_token_trace);
+                assert!(
+                    session.speculative_rejections > 0,
+                    "wrong prediction must be verified and rejected"
+                );
+            });
+        }
+        for limit in [1, 2, 7, 8, 9, 33] {
+            let mut limited = request.clone();
+            limited.options.max_tokens = limit;
+            engine
+                .session
+                .with_dependent_mut(|_, session| session.draft_history = None);
+            let reference = engine.generate(limited.clone(), &|| false).unwrap();
+            engine
+                .session
+                .with_dependent_mut(|_, session| session.draft_history = Some(Default::default()));
+            let actual = engine.generate(limited, &|| false).unwrap();
+            assert_generation_with_limit(
+                &reference,
+                &actual,
+                limit as usize,
+                "speculative output limit",
+            );
+        }
+        let stop: String = expected.text.chars().skip(8).take(3).collect();
+        if !stop.is_empty() {
+            let mut stopped = request.clone();
+            stopped.prompt = stopped.prompt.with_controls(GenerationControls {
+                stop: vec![stop],
+                ..Default::default()
+            });
+            engine
+                .session
+                .with_dependent_mut(|_, session| session.draft_history = None);
+            let reference = engine.generate(stopped.clone(), &|| false).unwrap();
+            engine
+                .session
+                .with_dependent_mut(|_, session| session.draft_history = Some(Default::default()));
+            engine.generate(request.clone(), &|| false).unwrap();
+            let actual = engine.generate(stopped, &|| false).unwrap();
+            assert_generation_with_limit(&reference, &actual, 64, "stop inside a verified draft");
+        }
+        let mut diagnostic = request.clone();
+        diagnostic.prompt = diagnostic.prompt.with_controls(GenerationControls {
+            logprobs: Some(0),
+            ..Default::default()
+        });
+        engine.session.with_dependent_mut(|_, session| {
+            session.draft_history = None;
+            session.generation_decode_calls = 0;
+        });
+        let reference = engine.generate(diagnostic.clone(), &|| false).unwrap();
+        let calls = engine
+            .session
+            .with_dependent(|_, session| session.generation_decode_calls);
+        engine.session.with_dependent_mut(|_, session| {
+            session.draft_history = Some(Default::default());
+            session.generation_decode_calls = 0;
+        });
+        let actual = engine.generate(diagnostic, &|| false).unwrap();
+        assert_generation_with_limit(
+            &reference,
+            &actual,
+            64,
+            "diagnostic path remains non-speculative",
+        );
+        assert!(actual.logprobs.is_some());
+        engine
+            .session
+            .with_dependent(|_, session| assert_eq!(calls, session.generation_decode_calls));
+        engine
+            .session
+            .with_dependent_mut(|_, session| session.draft_history = Some(Default::default()));
+        let emitted = Cell::new(0);
+        let cancelled = || emitted.get() >= 3;
+        let result = engine.generate_with_output(request.clone(), &cancelled, &mut |_| {
+            emitted.set(emitted.get() + 1);
+            Ok(())
+        });
+        if emitted.get() >= 3 {
+            assert!(result.is_err(), "cancelled draft must not complete");
+        }
+        let recovered = engine.generate(request, &|| false).unwrap();
+        assert_generation_with_limit(&expected, &recovered, 64, "post-cancellation recovery");
+    }
+    assert!(
+        saved_calls > 0,
+        "verified repeated output must save native decode calls"
+    );
+    eprintln!("verified speculative decoding saved {saved_calls} native decode calls");
+}
+
 // Observe the production reset policy against real native memory, without a
 // second removal probe that would empty it before the policy gets to run.
 struct ObservedMemory<'a, 'model> {
@@ -477,6 +748,15 @@ fn real_native_text_cache_reset_and_greedy_parity() {
             .expect("prime before cancellation");
         assert!(session.native_state.dirty);
     });
+    let retained = engine.session.with_dependent(|_, session| {
+        session.reuse_prefix
+            && !session.native_state.full_clear_required
+            && prefix_is_resident(
+                session.cached_prompt.len(),
+                session.context.kv_cache_seq_pos_min(0),
+                session.context.kv_cache_seq_pos_max(0),
+            )
+    });
     let polls = Cell::new(0);
     let result = engine.generate(text_request(&base), &|| {
         polls.set(polls.get() + 1);
@@ -487,22 +767,122 @@ fn real_native_text_cache_reset_and_greedy_parity() {
         matches!(result, Err(InferenceError::Internal(ref message)) if message == "request cancelled")
     );
     engine.session.with_dependent(|_, session| {
-        assert!(
-            session.cached_prompt.is_empty(),
-            "cancellation retained a prefix"
-        );
-        assert!(!session.native_state.dirty);
         assert!(!session.native_state.full_clear_required);
-        if session.native_state.ordinary_attention {
+        if retained {
             assert!(
-                GenerationMemory::is_empty(&session.context),
-                "cancellation retained native positions"
+                !session.cached_prompt.is_empty(),
+                "verified prefill was discarded"
             );
+            assert!(session.native_state.dirty);
+            assert_eq!(
+                session.context.kv_cache_seq_pos_max(0),
+                session.cached_prompt.len() as i32 - 1
+            );
+        } else {
+            assert!(session.cached_prompt.is_empty());
+            assert!(!session.native_state.dirty);
         }
     });
     let recovered = generate_text(&mut engine, &base, "after cancellation", &timed_out);
     assert_same_generation(&clean_base, &recovered, "cancellation recovery");
     assert!(!timed_out(), "120s cooperative deadline exceeded");
+}
+
+#[test]
+#[ignore = "loads an explicitly supplied tiny/local GGUF; run alone, GPU placement via LMA_TEST_TEXT_GPU_LAYERS"]
+fn real_native_cancelled_prefill_and_output_preserve_verified_checkpoint() {
+    let (model, model_id) = explicit_native_text_model();
+    let started = Instant::now();
+    let deadline = || started.elapsed() > Duration::from_secs(120);
+    let mut engine = LlamaEngine::load(ServeConfig {
+        model,
+        model_id,
+        context: 512,
+        batch: 32,
+        micro_batch: 32,
+        threads: 2,
+        gpu_layers: native_test_u32_env("LMA_TEST_TEXT_GPU_LAYERS", 0),
+        memory_fallback: "error".into(),
+        flash: "off".into(),
+        ..Default::default()
+    })
+    .expect("load one explicitly selected fixture, never a CPU fallback");
+    let base = "fn edit(value: i32) -> i32 { value + 1 }\n".repeat(6);
+    let changed = format!(
+        "{}// change the final expression\n",
+        &base[..base.len() - 16]
+    );
+    set_reuse(&mut engine, false);
+    let expected_base = generate_text(&mut engine, &base, "clean base", &deadline);
+    let expected_changed = generate_text(&mut engine, &changed, "clean changed", &deadline);
+    set_reuse(&mut engine, true);
+    engine.session.with_dependent_mut(|loaded, session| {
+        assert!(
+            session.native_state.ordinary_attention,
+            "fixture requires ordinary attention"
+        );
+        let tokens = tokenize_text_prompt(&loaded.model, &base);
+        assert!(
+            tokens.len() > 64 && tokens.len() + 4 <= 512,
+            "fixture must have 65..508 input tokens"
+        );
+        let polls = Cell::new(0);
+        let error = session
+            .prefill_text(tokens.clone(), 32, &|| {
+                polls.set(polls.get() + 1);
+                polls.get() > 2 || deadline()
+            })
+            .unwrap_err();
+        assert!(
+            matches!(error, InferenceError::Internal(message) if message == "request cancelled")
+        );
+        assert_eq!(session.cached_prompt, tokens[..64]);
+        session.discard_generated_state();
+        session.discard_generated_state();
+        assert_eq!(session.cached_prompt, tokens[..64]);
+        assert_eq!(session.context.kv_cache_seq_pos_min(0), 0);
+        assert_eq!(session.context.kv_cache_seq_pos_max(0), 63);
+        assert_eq!(prefix_to_reuse(&session.cached_prompt, &tokens, true), 64);
+    });
+    let recovered = generate_text(&mut engine, &base, "resume cancelled prefill", &deadline);
+    assert_same_generation(
+        &expected_base,
+        &recovered,
+        "partial prefill checkpoint parity",
+    );
+    // Remove the completed baseline's generation tail before simulating the
+    // next request's unfinished output at the prompt boundary.
+    engine.discard_request_state();
+    // Populate one unfinished output position, then exercise exactly the cleanup
+    // invoked after HTTP cancellation/failed result delivery.
+    engine.session.with_dependent_mut(|_, session| {
+        let count = session.cached_prompt.len();
+        let token = *session.cached_prompt.last().unwrap();
+        session.batch.clear();
+        session.batch.add(token, count as i32, &[0], true).unwrap();
+        session.decode_batch("fixture unfinished output").unwrap();
+        assert_eq!(session.context.kv_cache_seq_pos_max(0), count as i32);
+    });
+    engine.discard_request_state();
+    engine.discard_request_state();
+    engine.session.with_dependent(|_, session| {
+        assert_eq!(
+            session.context.kv_cache_seq_pos_max(0),
+            session.cached_prompt.len() as i32 - 1
+        );
+    });
+    let recovered = generate_text(
+        &mut engine,
+        &changed,
+        "changed edit after cancelled output",
+        &deadline,
+    );
+    assert_same_generation(
+        &expected_changed,
+        &recovered,
+        "cancelled output checkpoint parity",
+    );
+    assert!(!deadline());
 }
 
 #[derive(Debug)]

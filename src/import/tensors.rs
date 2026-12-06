@@ -666,6 +666,29 @@ pub(super) fn open_regular(path: &Path) -> Result<File> {
         return Err("tensor source is not a regular file".into());
     }
     let mut file = File::open(if path.is_absolute() { "/" } else { "." }).map_err(io_error)?;
+    // On macOS, /tmp, /var, and /etc are OS-sealed root symlinks into /private.
+    // Step into /private with O_NOFOLLOW|O_DIRECTORY so atomic symlink-free
+    // descriptor traversal works for paths rooted under those system aliases.
+    #[cfg(target_os = "macos")]
+    if path.is_absolute()
+        && matches!(
+            names.first().and_then(|n| n.to_str()),
+            Some("var" | "tmp" | "etc")
+        )
+    {
+        let private = CString::new("private").unwrap();
+        let fd = unsafe {
+            openat(
+                file.as_raw_fd(),
+                private.as_ptr(),
+                nofollow | nonblock | cloexec | directory,
+            )
+        };
+        if fd < 0 {
+            return Err(io_error(std::io::Error::last_os_error()));
+        }
+        file = unsafe { File::from_raw_fd(fd) };
+    }
     let last = names.len() - 1;
     for (i, name) in names.into_iter().enumerate() {
         let name = CString::new(name.as_bytes()).map_err(|_| "NUL in tensor path")?;

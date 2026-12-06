@@ -753,11 +753,19 @@ fn reuse_local(
     .map(Some)
 }
 
+fn canonical_location(path: &Path) -> Option<PathBuf> {
+    if let Ok(canonical) = fs::canonicalize(path) {
+        return Some(canonical);
+    }
+    let parent = path.parent()?;
+    let name = path.file_name()?;
+    Some(fs::canonicalize(parent).ok()?.join(name))
+}
+
 fn same_location(left: &Path, right: &Path) -> bool {
     left == right
-        || fs::canonicalize(left)
-            .ok()
-            .zip(fs::canonicalize(right).ok())
+        || canonical_location(left)
+            .zip(canonical_location(right))
             .is_some_and(|(left, right)| left == right)
 }
 
@@ -945,7 +953,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert_eq!(Path::new(&result.path), path);
+        assert_eq!(Path::new(&result.path), fs::canonicalize(&path).unwrap());
         assert!(!root.exists());
         assert!(!external.join(".registry-v1.json").exists());
         for (id, file) in [

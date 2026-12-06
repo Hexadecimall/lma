@@ -1,0 +1,108 @@
+name: Cross-platform checks
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ui-and-installer:
+    name: UI and installer fixtures (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest, ubuntu-24.04]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Test browser and desktop interfaces
+        run: node --test tests/chat_ui.mjs tests/desktop_ui.mjs
+      # Fixtures execute POSIX fake tools; Windows replacement is simulated here,
+      # not tested by installing or updating a running Windows application.
+      - uses: actions/setup-python@v5
+        if: runner.os != 'Windows'
+        with:
+          python-version: "3.12"
+      - name: Test isolated source installer
+        if: runner.os != 'Windows'
+        run: python3 -B -m unittest discover -s install -p 'test_*.py' -v
+      - name: Check POSIX installer syntax
+        if: runner.os != 'Windows'
+        run: sh -n install/install.sh
+
+  native:
+    name: Core tests and desktop check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest, ubuntu-24.04]
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+      # Desktop is a separate package/lockfile, but both builds reuse this target.
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux native and webview prerequisites
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            build-essential cmake ninja-build pkg-config clang libclang-dev \
+            libssl-dev libgtk-3-dev libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev librsvg2-dev
+      - name: Prepare macOS libclang and Metal compiler
+        if: runner.os == 'macOS'
+        run: |
+          brew list --versions llvm >/dev/null || brew install llvm
+          brew list --versions cmake >/dev/null || brew install cmake
+          echo "LIBCLANG_PATH=$(brew --prefix llvm)/lib" >> "$GITHUB_ENV"
+          xcode-select --print-path
+          if ! xcrun metal --version; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          xcrun metal --version
+          cmake --version
+      - name: Set up Windows MSVC environment
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+      - name: Locate Windows libclang and CMake
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $clang = 'C:\Program Files\LLVM\bin'
+          if (-not (Test-Path "$clang\libclang.dll")) {
+            throw 'The Windows runner must provide LLVM/libclang for bindgen.'
+          }
+          "LIBCLANG_PATH=$clang" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          cmake --version
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+          key: native-${{ matrix.os }}-${{ hashFiles('Cargo.lock', 'desktop/Cargo.lock') }}
+          cache-on-failure: true
+      # No CUDA toolkit is assumed. On Apple Silicon, no-default-features still
+      # includes llama-cpp-2's implicit Metal; this is not a CPU-only assertion.
+      - name: Check no-default core and test targets
+        run: cargo check --locked --no-default-features --all-targets
+      - name: Test no-default core
+        run: cargo test --locked --no-default-features
+      # Keep defaults: custom-protocol embeds assets. The macOS target dependency
+      # enables Metal; Linux/Windows use CPU. Checking does not launch the webview.
+      - name: Check standalone desktop and test targets
+        run: cargo check --locked --manifest-path desktop/Cargo.toml --all-targets

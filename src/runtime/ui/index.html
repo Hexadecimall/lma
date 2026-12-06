@@ -3,7 +3,7 @@
     <head>
         <meta charset="utf-8" />
         <meta name="viewport" content="width=device-width, initial-scale=1" />
-        <meta name="color-scheme" content="dark" />
+        <meta name="color-scheme" content="dark light" />
         <meta name="referrer" content="no-referrer" />
         <title>lma</title>
         <link rel="stylesheet" href="/style.css" />
@@ -90,8 +90,23 @@
                             ><span class="chevron" aria-hidden="true">⌄</span>
                         </button>
                         <span id="model-status" role="status">Connecting…</span>
+                        <select
+                            id="web-model-select"
+                            class="web-model-select"
+                            aria-label="Choose model"
+                            hidden
+                        ></select>
                     </div>
                     <div class="header-actions">
+                        <button
+                            id="theme-toggle"
+                            class="icon-button"
+                            type="button"
+                            aria-label="Switch to light theme"
+                            title="Switch to light theme"
+                        >
+                            Theme
+                        </button>
                         <button
                             id="refresh-model"
                             class="icon-button"
@@ -145,21 +160,60 @@
                                 type="button"
                                 data-prompt="Help me implement the following.\n\n"
                             >
-                                <span aria-hidden="true">＋</span>Build
+                                <span class="starter-icon" aria-hidden="true"
+                                    >＋</span
+                                >
+                                <span class="starter-copy">
+                                    <span class="starter-title">Build</span>
+                                    <span class="starter-sub"
+                                        >Write or refactor code</span
+                                    >
+                                </span>
                             </button>
                             <button
                                 class="starter"
                                 type="button"
                                 data-prompt="Review this code for correctness, edge cases, and security.\n\n"
                             >
-                                <span aria-hidden="true">⌕</span>Review
+                                <span class="starter-icon" aria-hidden="true"
+                                    >⌕</span
+                                >
+                                <span class="starter-copy">
+                                    <span class="starter-title">Review</span>
+                                    <span class="starter-sub"
+                                        >Audit bugs &amp; edge cases</span
+                                    >
+                                </span>
                             </button>
                             <button
                                 class="starter"
                                 type="button"
                                 data-prompt="Explain how this code works.\n\n"
                             >
-                                <span aria-hidden="true">≋</span>Explain
+                                <span class="starter-icon" aria-hidden="true"
+                                    >≋</span
+                                >
+                                <span class="starter-copy">
+                                    <span class="starter-title">Explain</span>
+                                    <span class="starter-sub"
+                                        >Break down complex logic</span
+                                    >
+                                </span>
+                            </button>
+                            <button
+                                class="starter"
+                                type="button"
+                                data-prompt="Help me diagnose and fix this bug.\n\n"
+                            >
+                                <span class="starter-icon" aria-hidden="true"
+                                    >⚡</span
+                                >
+                                <span class="starter-copy">
+                                    <span class="starter-title">Debug</span>
+                                    <span class="starter-sub"
+                                        >Trace errors &amp; root causes</span
+                                    >
+                                </span>
                             </button>
                         </div>
                     </div>
@@ -271,7 +325,8 @@
                     </form>
                     <div class="composer-meta">
                         <span id="composer-hint" title="Send message"
-                            ><kbd id="send-shortcut">Ctrl Enter</kbd></span
+                            ><kbd id="send-shortcut">Enter</kbd> send ·
+                            <kbd>Shift+Enter</kbd> newline</span
                         >
                     </div>
                 </div>
@@ -476,7 +531,7 @@
                                 min="1"
                                 max="4294967295"
                                 step="1"
-                                value="128"
+                                value="2048"
                                 required
                             />
                         </div>

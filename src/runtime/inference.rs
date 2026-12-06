@@ -1059,17 +1059,35 @@ struct Session<'model> {
     batch: LlamaBatch<'static>,
     #[cfg(feature = "vision")]
     vision: Option<llama_cpp_2::mtmd::MtmdContext>,
-    // Only successfully decoded text-prompt tokens are candidates for reuse.
-    // Generation tokens can exist in memory but are always removed before prefill.
+    // Successfully decoded text-prompt tokens, kept independently so a
+    // cancelled turn can roll back to the prompt without publishing its output.
     cached_prompt: Vec<LlamaToken>,
+    // The decoded portion of a successfully finished answer, never the
+    // unevaluated final token or unaccepted speculative tokens.
+    cached_output: Vec<LlamaToken>,
     reuse_prefix: bool,
     native_state: GenerationState,
+    draft_history: Option<super::speculation::DraftHistory>,
+    #[cfg(test)]
+    generation_decode_calls: usize,
+    #[cfg(test)]
+    prefill_tokens_evaluated: usize,
+    #[cfg(test)]
+    generated_token_trace: Vec<LlamaToken>,
+    #[cfg(test)]
+    speculative_rejections: usize,
 }
 
 trait GenerationMemory {
     fn remove_all(&mut self) -> bool;
     fn is_empty(&self) -> bool;
     fn full_clear(&mut self);
+    fn prefix_range(&self) -> (i32, i32) {
+        (-1, -1)
+    }
+    fn remove_suffix(&mut self, _keep: usize) -> bool {
+        false
+    }
 }
 
 impl GenerationMemory for LlamaContext<'_> {
@@ -1083,6 +1101,16 @@ impl GenerationMemory for LlamaContext<'_> {
 
     fn full_clear(&mut self) {
         self.clear_kv_cache();
+    }
+
+    fn prefix_range(&self) -> (i32, i32) {
+        (self.kv_cache_seq_pos_min(0), self.kv_cache_seq_pos_max(0))
+    }
+
+    fn remove_suffix(&mut self, keep: usize) -> bool {
+        u32::try_from(keep).is_ok_and(|keep| {
+            matches!(self.clear_kv_cache_seq(Some(0), Some(keep), None), Ok(true))
+        })
     }
 }
 
@@ -1110,6 +1138,34 @@ impl GenerationState {
     fn require_full_clear(&mut self) {
         self.mark_dirty();
         self.full_clear_required = true;
+    }
+
+    /// Discard unfinished output, not verified prefill. The next request still
+    /// re-evaluates its last prompt token, so stale generation logits are unused.
+    fn retain_checkpoint(
+        &mut self,
+        memory: &mut impl GenerationMemory,
+        checkpoint: usize,
+        enabled: bool,
+    ) -> bool {
+        if enabled && self.dirty && self.ordinary_attention && !self.full_clear_required {
+            let (min, max) = memory.prefix_range();
+            if prefix_is_resident(checkpoint, min, max) {
+                if usize::try_from(max).ok() == checkpoint.checked_sub(1) {
+                    return true;
+                }
+                if memory.remove_suffix(checkpoint) {
+                    let (min, max) = memory.prefix_range();
+                    if min == 0 && usize::try_from(max).ok() == checkpoint.checked_sub(1) {
+                        return true;
+                    }
+                }
+                // A rejected/partial suffix mutation is not a valid checkpoint.
+                self.require_full_clear();
+            }
+        }
+        self.reset(memory);
+        false
     }
 
     fn reset(&mut self, memory: &mut impl GenerationMemory) {
@@ -1301,11 +1357,11 @@ impl LlamaEngine {
                 cancelled,
                 emit,
             );
-            // Decode may have partially mutated native memory even when it fails.
-            // Also check cancellation after the last decode/UTF-8 flush, not just before it.
+            // Completed native prefill is reusable even if the consumer cancels.
+            // A failed decode marks the checkpoint unsafe and forces a full clear.
             let was_cancelled = cancelled();
             if !retain_prefix(session.reuse_prefix, result.is_ok(), was_cancelled) {
-                session.reset();
+                session.discard_generated_state();
             }
             loaded.checkpoint_experts(false);
             if let Some(stats) = loaded.model.expert_cache_stats() {
@@ -1463,8 +1519,19 @@ impl LlamaEngine {
                 #[cfg(feature = "vision")]
                 vision,
                 cached_prompt: Vec::new(),
+                cached_output: Vec::new(),
                 reuse_prefix,
                 native_state,
+                draft_history: (reuse_prefix && std::env::var_os("LMA_DISABLE_SPECULATION").is_none())
+                    .then(super::speculation::DraftHistory::default),
+                #[cfg(test)]
+                generation_decode_calls: 0,
+                #[cfg(test)]
+                prefill_tokens_evaluated: 0,
+                #[cfg(test)]
+                generated_token_trace: Vec::new(),
+                #[cfg(test)]
+                speculative_rejections: 0,
             })
         })
         })().map_err(LoadFailure::Initialization)?;
@@ -1474,6 +1541,15 @@ impl LlamaEngine {
 
 impl Engine for LlamaEngine {
     fn validate_generation(&self, request: &GenerationRequest) -> Result<(), InferenceError> {
+        if !self
+            .session
+            .with_dependent(|_, session| session.context.uses_causal_attention())
+        {
+            return Err(InferenceError::Invalid(
+                "Text generation requires a causal model. Use the embeddings endpoint with this non-causal model."
+                    .into(),
+            ));
+        }
         let n_vocab = self.session.borrow_owner().model.n_vocab();
         if let Some(controls) = request.prompt.generation_controls() {
             controls.validate_vocab(n_vocab)?;
@@ -1589,7 +1665,7 @@ impl Engine for LlamaEngine {
 
     fn discard_request_state(&mut self) {
         self.session
-            .with_dependent_mut(|_, session| session.reset());
+            .with_dependent_mut(|_, session| session.discard_generated_state());
     }
 
     fn generate(
@@ -1793,7 +1869,52 @@ fn truncate_embedding_tokens(
 impl Session<'_> {
     fn reset(&mut self) {
         self.cached_prompt.clear();
+        self.cached_output.clear();
         self.native_state.reset(&mut self.context);
+    }
+
+    fn discard_generated_state(&mut self) {
+        self.cached_output.clear();
+        if !self.native_state.retain_checkpoint(
+            &mut self.context,
+            self.cached_prompt.len(),
+            self.reuse_prefix,
+        ) {
+            self.cached_prompt.clear();
+        }
+        self.batch.clear();
+    }
+
+    fn decode_batch(&mut self, phase: &str) -> Result<(), InferenceError> {
+        #[cfg(test)]
+        if phase == "generation" {
+            self.generation_decode_calls += 1;
+        }
+        let prior_requirement = self.native_state.full_clear_required;
+        self.native_state.require_full_clear();
+        self.context
+            .decode(&mut self.batch)
+            .map_err(|error| InferenceError::Internal(format!("{phase} decode failed: {error}")))?;
+        // Only a successfully completed native call restores checkpoint trust.
+        self.native_state.full_clear_required = prior_requirement;
+        Ok(())
+    }
+
+    fn decode_generation_tokens(
+        &mut self,
+        first: LlamaToken,
+        draft: &[LlamaToken],
+        position: i32,
+    ) -> Result<(), InferenceError> {
+        self.batch.clear();
+        for (offset, token) in std::iter::once(&first).chain(draft).enumerate() {
+            self.batch
+                .add(*token, position + offset as i32, &[0], true)
+                .map_err(|error| {
+                    InferenceError::Internal(format!("token batching failed: {error}"))
+                })?;
+        }
+        self.decode_batch("generation")
     }
 
     fn prefill_text(
@@ -1802,7 +1923,12 @@ impl Session<'_> {
         batch_size: usize,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(), InferenceError> {
-        let mut keep = prefix_to_reuse(&self.cached_prompt, &tokens, self.reuse_prefix);
+        let mut keep = prefix_with_completed_output(
+            &self.cached_prompt,
+            &self.cached_output,
+            &tokens,
+            self.reuse_prefix,
+        );
         // Only use a prefix still present in native memory, including sliding-window
         // layers (the pinned memory API reports their minimum retained position).
         // Do not force full-size SWA caches just for reuse: preserve GPU-fit models.
@@ -1827,6 +1953,18 @@ impl Session<'_> {
         }
         if keep == 0 {
             self.reset();
+        } else {
+            // The old suffix is gone. Never label new partially decoded KV with
+            // token IDs from the previous request if prefill is cancelled.
+            self.cached_prompt.truncate(keep);
+            let reused_output = keep - self.cached_prompt.len();
+            self.cached_prompt
+                .extend_from_slice(&self.cached_output[..reused_output]);
+            self.cached_output.clear();
+        }
+        if self.reuse_prefix {
+            self.cached_prompt
+                .reserve(tokens.len().saturating_sub(keep));
         }
         for (chunk_index, chunk) in tokens[keep..].chunks(batch_size).enumerate() {
             ensure_active(cancelled)?;
@@ -1839,15 +1977,15 @@ impl Session<'_> {
                         InferenceError::Internal(format!("prompt batching failed: {error}"))
                     })?;
             }
-            self.native_state.mark_dirty();
-            self.context.decode(&mut self.batch).map_err(|error| {
-                InferenceError::Internal(format!("prompt decode failed: {error}"))
-            })?;
-        }
-        // Publish only a fully decoded prompt, taking the tokenizer's allocation
-        // instead of copying every prefill chunk into a second token buffer.
-        if self.reuse_prefix {
-            self.cached_prompt = tokens;
+            self.decode_batch("prompt")?;
+            #[cfg(test)]
+            {
+                self.prefill_tokens_evaluated += chunk.len();
+            }
+            if self.reuse_prefix {
+                // Checkpoint each fully decoded chunk, never an in-flight batch.
+                self.cached_prompt.extend_from_slice(chunk);
+            }
         }
         Ok(())
     }
@@ -1861,6 +1999,10 @@ impl Session<'_> {
         cancelled: &dyn Fn() -> bool,
         emit: &mut dyn FnMut(&str) -> Result<(), InferenceError>,
     ) -> Result<Generation, InferenceError> {
+        #[cfg(test)]
+        {
+            self.prefill_tokens_evaluated = 0;
+        }
         let options = request.options;
         options.validate(config.context)?;
         ensure_active(cancelled)?;
@@ -1899,8 +2041,8 @@ impl Session<'_> {
             .unwrap_or_default();
         // Reject IDs before prefill/reset or any other mutation of native state.
         controls.validate_vocab(model.n_vocab())?;
-        let greedy_fast_path =
-            use_controlled_greedy_fast_path(&options, grammar.is_some(), &controls);
+        let has_grammar = grammar.is_some();
+        let greedy_fast_path = use_controlled_greedy_fast_path(&options, has_grammar, &controls);
         // The enabled path applies constraints once to the full vocabulary, then
         // records pre-temperature/pre-top-p probabilities before selection.
         let (mut diagnostic_sampler, mut sampler) = if controls.logprobs.is_some() {
@@ -1994,8 +2136,46 @@ impl Session<'_> {
             position = prompt_tokens as i32;
         }
         let vocab = model.vocab();
+        let cache_output = self.reuse_prefix && !has_images;
+        // Prefill consumed or invalidated the previous output checkpoint.
+        let mut output_checkpoint = std::mem::take(&mut self.cached_output);
+
+        let max_draft = speculative_draft_capacity(batch_size, self.context.n_ubatch() as usize);
+        let mut speculate = !has_images
+            && !has_grammar
+            && controls.logprobs.is_none()
+            && self.reuse_prefix
+            && config.expert_cache_mib == 0
+            && max_draft >= 1
+            && self.draft_history.is_some();
+        let mut verified_tokens = if speculate {
+            self.cached_prompt.clone()
+        } else {
+            Vec::new()
+        };
+        if speculate {
+            self.draft_history
+                .as_mut()
+                .unwrap()
+                .begin_record(&verified_tokens);
+        }
+        let mut draft = Vec::new();
+        let mut draft_index = 0usize;
+        let mut draft_misses = 0usize;
+        let mut draft_cooldown = 0usize;
+        // Start with the fast 16-token Metal 4 tile (1 + 15), and adaptively
+        // ramp up to 31 (n=32) and 63 (n=64) on sustained acceptance streaks.
+        let base_draft_window = 15.min(max_draft);
+        let mut draft_window = base_draft_window;
+        let mut logits_index = -1;
+        // Reused across tokens so the logprob path does not allocate a
+        // vocabulary-sized candidate array for every generated token.
+        let mut candidate_buffer: Vec<llama_cpp_2::token::data::LlamaTokenData> = Vec::new();
+        let mut piece = Vec::with_capacity(32);
 
         let mut decoder = UTF_8.new_decoder_without_bom_handling();
+        #[cfg(test)]
+        self.generated_token_trace.clear();
         let mut result = Generation {
             text: String::new(),
             prompt_tokens,
@@ -2009,15 +2189,16 @@ impl Session<'_> {
             let mut distribution = None;
             let token = if let Some(preprocessor) = diagnostic_sampler.as_mut() {
                 use llama_cpp_2::token::{data::LlamaTokenData, data_array::LlamaTokenDataArray};
-                let mut candidates = LlamaTokenDataArray::new(
+                candidate_buffer.clear();
+                candidate_buffer.extend(
                     self.context
-                        .get_logits_ith(-1)
+                        .get_logits_ith(logits_index)
                         .iter()
                         .enumerate()
-                        .map(|(id, logit)| LlamaTokenData::new(LlamaToken(id as i32), *logit, 0.0))
-                        .collect(),
-                    false,
+                        .map(|(id, logit)| LlamaTokenData::new(LlamaToken(id as i32), *logit, 0.0)),
                 );
+                let mut candidates =
+                    LlamaTokenDataArray::new(std::mem::take(&mut candidate_buffer), false);
                 preprocessor.apply(&mut candidates);
                 // Candidate `p` is native sampler scratch (possibly not populated
                 // until top-p). Normalize filtered logits ourselves, before the
@@ -2037,27 +2218,30 @@ impl Session<'_> {
                 // once here; the selection-only chain has no such history.
                 preprocessor.accept(token);
                 sampler.accept(token);
+                candidate_buffer = std::mem::take(&mut candidates.data);
                 token
             } else if greedy_fast_path {
                 // The logits borrow ends at selection, before any context mutation.
-                let token = greedy_token(self.context.get_logits_ith(-1)).ok_or_else(|| {
-                    InferenceError::Internal(
-                        "greedy sampling received empty or oversized logits".into(),
-                    )
-                })?;
+                let token =
+                    greedy_token(self.context.get_logits_ith(logits_index)).ok_or_else(|| {
+                        InferenceError::Internal(
+                            "greedy sampling received empty or oversized logits".into(),
+                        )
+                    })?;
                 // sample() accepts internally; the shortcut must accept exactly once too.
                 sampler.accept(token);
                 token
             } else {
-                sampler.sample(&self.context, -1)
+                sampler.sample(&self.context, logits_index)
             };
             result.completion_tokens += 1;
+            #[cfg(test)]
+            self.generated_token_trace.push(token);
             let is_eog = vocab.is_eog(token);
-            let piece = if is_eog {
-                Vec::new()
-            } else {
-                vocab.token_to_piece(token, false, None)
-            };
+            piece.clear();
+            if !is_eog {
+                vocab.token_to_piece_into(token, &mut piece, false, None);
+            }
             if let (Some(collector), Some(distribution)) = (diagnostics.as_mut(), distribution) {
                 collector.record(token, is_eog, piece.clone(), distribution, |id| {
                     // Special/EOG alternatives have no visible text and must not
@@ -2073,6 +2257,16 @@ impl Session<'_> {
                 result.finish_reason = "stop";
                 break;
             }
+            if cache_output {
+                output_checkpoint.push(token);
+            }
+            if speculate {
+                verified_tokens.push(token);
+                self.draft_history
+                    .as_mut()
+                    .unwrap()
+                    .push_live_token(token);
+            }
             if append_budgeted_generation_utf8(
                 &mut decoder,
                 &piece,
@@ -2087,17 +2281,94 @@ impl Session<'_> {
             }
             ensure_active(cancelled)?;
             if index + 1 < output_limit {
-                self.batch.clear();
-                self.batch
-                    .add(token, position, &[0], true)
-                    .map_err(|error| {
-                        InferenceError::Internal(format!("token batching failed: {error}"))
-                    })?;
-                self.native_state.mark_dirty();
-                self.context.decode(&mut self.batch).map_err(|error| {
-                    InferenceError::Internal(format!("generation decode failed: {error}"))
-                })?;
+                if !draft.is_empty() {
+                    if draft[draft_index] == token {
+                        draft_index += 1;
+                        position += 1;
+                        logits_index = draft_index as i32;
+                        if draft_index == draft.len() {
+                            if draft.len() >= 12 {
+                                draft_window = (draft_window * 2 + 1).min(max_draft);
+                            }
+                            draft.clear();
+                            logits_index = -1;
+                            draft_misses = 0;
+                        }
+                        continue;
+                    }
+                    // Only the sampled token is accepted. Remove the guessed
+                    // suffix before evaluating that correction at its real position.
+                    #[cfg(test)]
+                    {
+                        self.speculative_rejections += 1;
+                    }
+                    if !self.native_state.retain_checkpoint(
+                        &mut self.context,
+                        position as usize,
+                        true,
+                    ) {
+                        self.reset();
+                        let replay =
+                            self.prefill_text(verified_tokens.clone(), batch_size, cancelled);
+                        self.cached_prompt.truncate(prompt_tokens);
+                        replay?;
+                        position = verified_tokens.len() as i32;
+                        self.draft_history = None;
+                        speculate = false;
+                        draft.clear();
+                        logits_index = -1;
+                        continue;
+                    }
+                    let accepted = draft_index;
+                    let was_miss = accepted == 0 || (draft.len() >= 8 && accepted < 2);
+                    if was_miss {
+                        draft_window = base_draft_window;
+                        draft_misses += 1;
+                        if draft_misses >= 2 {
+                            draft_cooldown = 16;
+                            draft_misses = 0;
+                        }
+                    } else {
+                        draft_misses = 0;
+                        if accepted < 4 {
+                            draft_window = base_draft_window;
+                        } else if accepted >= 12 {
+                            draft_window = draft_window.max(31.min(max_draft));
+                        }
+                    }
+                    draft.clear();
+                    if speculate && draft_cooldown == 0 && accepted >= 1 {
+                        let maximum = draft_window
+                            .min(output_limit.saturating_sub(index + 2) as usize)
+                            .min((context_size as usize).saturating_sub(position as usize + 1));
+                        draft = self.draft_history.as_ref().unwrap().propose(
+                            &verified_tokens[..verified_tokens.len() - 1],
+                            token,
+                            maximum,
+                        );
+                    }
+                    self.decode_generation_tokens(token, &draft, position)?;
+                    position += 1;
+                    draft_index = 0;
+                    logits_index = if draft.is_empty() { -1 } else { 0 };
+                    continue;
+                }
+                if speculate && draft_cooldown == 0 {
+                    let maximum = draft_window
+                        .min(output_limit.saturating_sub(index + 2) as usize)
+                        .min((context_size as usize).saturating_sub(position as usize + 1));
+                    draft = self.draft_history.as_ref().unwrap().propose(
+                        &verified_tokens[..verified_tokens.len() - 1],
+                        token,
+                        maximum,
+                    );
+                } else {
+                    draft_cooldown = draft_cooldown.saturating_sub(1);
+                }
+                self.decode_generation_tokens(token, &draft, position)?;
                 position += 1;
+                draft_index = 0;
+                logits_index = if draft.is_empty() { -1 } else { 0 };
             }
         }
         if append_budgeted_generation_utf8(
@@ -2119,6 +2390,16 @@ impl Session<'_> {
         }
         if has_images {
             self.reset();
+            if let Some(history) = self.draft_history.as_mut() {
+                history.clear();
+            }
+        }
+        if cache_output {
+            // Position advances only over accepted native KV. The last sampled
+            // token, stop sequence, or unverified speculative suffix can
+            // extend beyond this boundary and does not enter the checkpoint.
+            output_checkpoint.truncate((position as usize).saturating_sub(prompt_tokens));
+            self.cached_output = output_checkpoint;
         }
         Ok(result)
     }
@@ -2128,13 +2409,21 @@ impl Session<'_> {
 /// Subtract the maximum before both exponentiation and the final log subtraction:
 /// adding ln(sum) to an enormous maximum would lose the normalization entirely.
 struct LogprobDistribution {
-    scores: Vec<(LlamaToken, f64)>,
+    // Raw post-preprocessing logits. Normalized scores are derived on demand
+    // from `max`/`log_sum`, so no second vocabulary-sized f64 array is built
+    // per generated token.
+    logits: Vec<f32>,
+    // Token ids when they are not simply 0..n in order (None = id equals index,
+    // which makes `selected` O(1) instead of a linear vocabulary scan).
+    ids: Option<Vec<i32>>,
+    max: f64,
+    log_sum: f64,
     top: Vec<(LlamaToken, f64)>,
 }
 
 impl LogprobDistribution {
     fn new(
-        logits: impl Iterator<Item = (LlamaToken, f32)> + Clone,
+        candidates: impl Iterator<Item = (LlamaToken, f32)>,
         top_count: usize,
     ) -> Result<Self, InferenceError> {
         if top_count > 20 {
@@ -2142,13 +2431,25 @@ impl LogprobDistribution {
                 "at most 20 top logprobs are supported".into(),
             ));
         }
+        let mut logits: Vec<f32> = Vec::with_capacity(candidates.size_hint().0);
+        let mut ids: Vec<i32> = Vec::new();
+        let mut dense = true;
         let mut max = f64::NEG_INFINITY;
-        for (_, logit) in logits.clone() {
+        for (id, logit) in candidates {
             if logit.is_nan() || logit == f32::INFINITY {
                 return Err(InferenceError::Internal(
                     "native logprobs received NaN or positive infinity".into(),
                 ));
             }
+            let index = logits.len();
+            if dense && usize::try_from(id.0).ok() != Some(index) {
+                dense = false;
+                ids.extend(0..index as i32);
+            }
+            if !dense {
+                ids.push(id.0);
+            }
+            logits.push(logit);
             max = max.max(f64::from(logit));
         }
         if !max.is_finite() {
@@ -2157,21 +2458,29 @@ impl LogprobDistribution {
             ));
         }
         let sum: f64 = logits
-            .clone()
-            .map(|(_, score)| (f64::from(score) - max).exp())
+            .iter()
+            .map(|&score| (f64::from(score) - max).exp())
             .sum();
         let log_sum = sum.ln();
-        let scores: Vec<_> = logits
-            .map(|(id, score)| (id, (f64::from(score) - max) - log_sum))
-            .collect();
         // A bounded top-k avoids sorting or allocating another vocabulary-sized
         // array. Some(0), including internal best_of scoring, allocates no top-k.
         let mut top: Vec<(LlamaToken, f64)> = Vec::with_capacity(top_count);
         if top_count > 0 {
-            for &(id, score) in &scores {
+            for (position, &logit) in logits.iter().enumerate() {
+                let score = (f64::from(logit) - max) - log_sum;
                 if !score.is_finite() {
                     continue;
                 }
+                // Cheap rejection once full; equal scores still go through the
+                // id tie-break below.
+                if top.len() == top_count && top[top_count - 1].1 > score {
+                    continue;
+                }
+                let id = if dense {
+                    LlamaToken(position as i32)
+                } else {
+                    LlamaToken(ids[position])
+                };
                 let index = top.partition_point(|(other_id, other_score)| {
                     *other_score > score || (*other_score == score && other_id.0 < id.0)
                 });
@@ -2183,14 +2492,40 @@ impl LogprobDistribution {
                 }
             }
         }
-        Ok(Self { scores, top })
+        Ok(Self {
+            logits,
+            ids: (!dense).then_some(ids),
+            max,
+            log_sum,
+            top,
+        })
+    }
+
+    #[cfg(test)]
+    fn scores(&self) -> Vec<(LlamaToken, f64)> {
+        (0..self.logits.len())
+            .map(|position| {
+                let id = match &self.ids {
+                    Some(ids) => LlamaToken(ids[position]),
+                    None => LlamaToken(position as i32),
+                };
+                (
+                    id,
+                    (f64::from(self.logits[position]) - self.max) - self.log_sum,
+                )
+            })
+            .collect()
     }
 
     fn selected(&self, token: LlamaToken) -> Result<f64, InferenceError> {
-        self.scores
-            .iter()
-            .find(|(id, _)| *id == token)
-            .map(|(_, score)| *score)
+        let position = match &self.ids {
+            None => usize::try_from(token.0)
+                .ok()
+                .filter(|position| *position < self.logits.len()),
+            Some(ids) => ids.iter().position(|id| *id == token.0),
+        };
+        position
+            .map(|position| (f64::from(self.logits[position]) - self.max) - self.log_sum)
             .filter(|score| score.is_finite())
             .ok_or_else(|| {
                 InferenceError::Internal(
@@ -2307,16 +2642,13 @@ fn use_greedy_fast_path(options: &Options, has_grammar: bool) -> bool {
 }
 
 fn greedy_token(logits: &[f32]) -> Option<LlamaToken> {
-    logits.first()?;
-    let mut selected = 0;
-    for index in 1..logits.len() {
-        // Match native greedy's strict comparison, including ties and NaNs.
-        // max_by/total_cmp would change its first-NaN and first-maximum behavior.
-        if logits[index] > logits[selected] {
-            selected = index;
-        }
-    }
-    i32::try_from(selected).ok().map(LlamaToken)
+    i32::try_from(super::greedy::index(logits)?).ok().map(LlamaToken)
+}
+
+fn speculative_draft_capacity(batch: usize, micro_batch: usize) -> usize {
+    // One slot is for the token already selected by the target. Splitting a
+    // verification pass over multiple physical batches defeats speculative decode.
+    super::speculation::MAX_DRAFT_TOKENS.min(batch.min(micro_batch).saturating_sub(1))
 }
 
 fn use_controlled_greedy_fast_path(
@@ -2461,6 +2793,33 @@ fn prefix_to_reuse<T: Eq>(cached: &[T], next: &[T], enabled: bool) -> usize {
         .take(next.len().saturating_sub(1))
         .take_while(|(cached, next)| cached == next)
         .count()
+}
+
+fn prefix_with_completed_output<T: Eq>(
+    prompt: &[T],
+    output: &[T],
+    next: &[T],
+    enabled: bool,
+) -> usize {
+    let keep = prefix_to_reuse(prompt, next, enabled);
+    if keep == prompt.len() && keep != 0 {
+        keep + prefix_to_reuse(output, &next[keep..], enabled)
+    } else {
+        keep
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn completed_output_prefix_stops_at_edits_or_the_final_prompt_token() {
+    let prompt = [1, 2, 3];
+    let output = [4, 5, 6];
+    assert_eq!(prefix_with_completed_output(&prompt, &output, &[1, 2, 3, 4, 5, 6, 7], true), 6);
+    assert_eq!(prefix_with_completed_output(&prompt, &output, &[1, 2, 3, 4, 5, 6], true), 5);
+    assert_eq!(prefix_with_completed_output(&prompt, &output, &[1, 2, 3, 4, 9, 8], true), 4);
+    assert_eq!(prefix_with_completed_output(&prompt, &output, &[1, 2, 9, 4, 5, 6], true), 2);
+    assert_eq!(prefix_with_completed_output(&prompt, &output, &[1, 2, 3, 4, 5, 6, 7], false), 0);
+    assert_eq!(prefix_with_completed_output(&[], &output, &[4, 5, 6], true), 0);
 }
 
 fn validate_image_support(
@@ -2960,7 +3319,7 @@ mod tests {
     fn logprobs_normalize_stably_rank_ties_and_bound_topk() {
         let logits = [0.0, 2.0_f32.ln(), 3.0_f32.ln(), f32::NEG_INFINITY];
         let scored = distribution(&logits, 20).unwrap();
-        let sum: f64 = scored.scores.iter().map(|(_, score)| score.exp()).sum();
+        let sum: f64 = scored.scores().iter().map(|(_, score)| score.exp()).sum();
         assert!((sum - 1.0).abs() < 1e-12);
         for (id, expected) in [1.0_f64 / 6.0, 2.0 / 6.0, 3.0 / 6.0]
             .into_iter()
@@ -2984,7 +3343,7 @@ mod tests {
         for offset in [-10_000.0, 10_000.0] {
             let shifted = distribution(&[offset, offset + 1.0, offset - 2.0], 2).unwrap();
             let base = distribution(&[0.0, 1.0, -2.0], 2).unwrap();
-            assert_eq!(shifted.scores, base.scores);
+            assert_eq!(shifted.scores(), base.scores());
         }
         let many: Vec<f32> = (0..100).map(|id| id as f32).collect();
         let top = distribution(&many, 20).unwrap();
@@ -3051,7 +3410,7 @@ mod tests {
                         .unwrap();
                 assert_eq!(scores.top.len(), 2);
                 assert!(!scores.top.iter().any(|(id, _)| *id == LlamaToken(0)));
-                let total: f64 = scores.scores.iter().map(|(_, p)| p.exp()).sum();
+                let total: f64 = scores.scores().iter().map(|(_, p)| p.exp()).sum();
                 assert!((total - 1.0).abs() < 1e-12);
                 let expected = |id: usize, base: f64| {
                     base - 0.5 * accepted[id] as f64 - if accepted[id] > 0 { 0.25 } else { 0.0 }
@@ -5147,6 +5506,13 @@ mod tests {
     }
 
     #[test]
+    fn speculative_verification_reserves_one_token_and_fits_one_physical_batch() {
+        for (batch, micro_batch, expected) in [(512, 128, 63), (512, 4, 3), (512, 2, 1), (32, 1, 0), (5, 128, 4)] {
+            assert_eq!(speculative_draft_capacity(batch, micro_batch), expected);
+        }
+    }
+
+    #[test]
     fn borrowed_greedy_matches_native_for_ties_negatives_infinities_and_nans() {
         assert!(greedy_token(&[]).is_none());
         for (logits, expected) in [
@@ -5226,6 +5592,150 @@ mod tests {
         fn full_clear(&mut self) {
             self.clears += 1;
             self.empty = true;
+        }
+    }
+
+    struct CheckpointMemory {
+        min: i32,
+        max: i32,
+        suffix_ok: bool,
+        corrupt_suffix: bool,
+        suffix_removals: usize,
+        logical_resets: usize,
+        full_resets: usize,
+    }
+    impl GenerationMemory for CheckpointMemory {
+        fn remove_all(&mut self) -> bool {
+            self.logical_resets += 1;
+            self.min = -1;
+            self.max = -1;
+            true
+        }
+        fn is_empty(&self) -> bool {
+            self.min == -1 && self.max == -1
+        }
+        fn full_clear(&mut self) {
+            self.full_resets += 1;
+            self.min = -1;
+            self.max = -1;
+        }
+        fn prefix_range(&self) -> (i32, i32) {
+            (self.min, self.max)
+        }
+        fn remove_suffix(&mut self, keep: usize) -> bool {
+            self.suffix_removals += 1;
+            if self.suffix_ok {
+                self.max = keep as i32 - if self.corrupt_suffix { 2 } else { 1 };
+            }
+            self.suffix_ok
+        }
+    }
+    fn checkpoint_memory(min: i32, max: i32) -> CheckpointMemory {
+        CheckpointMemory {
+            min,
+            max,
+            suffix_ok: true,
+            corrupt_suffix: false,
+            suffix_removals: 0,
+            logical_resets: 0,
+            full_resets: 0,
+        }
+    }
+
+    #[test]
+    fn cancelled_completion_retains_only_verified_prompt_checkpoint() {
+        let mut state = GenerationState::new(false, false);
+        state.mark_dirty();
+        let mut memory = checkpoint_memory(0, 110);
+        assert!(state.retain_checkpoint(&mut memory, 96, true));
+        assert_eq!(memory.prefix_range(), (0, 95));
+        assert_eq!(memory.suffix_removals, 1);
+        assert_eq!((memory.logical_resets, memory.full_resets), (0, 0));
+        assert!(state.dirty && !state.full_clear_required);
+        // Both the engine and worker can perform cleanup; a second call must not
+        // wipe the prompt or issue another native suffix removal.
+        assert!(state.retain_checkpoint(&mut memory, 96, true));
+        assert_eq!(memory.suffix_removals, 1);
+    }
+
+    #[test]
+    fn cancelled_partial_prefill_keeps_exactly_completed_chunks() {
+        let tokens: Vec<_> = (0..200).collect();
+        let mut checkpoint = Vec::new();
+        for chunk in tokens.chunks(32).take(2) {
+            checkpoint.extend_from_slice(chunk);
+        }
+        let mut state = GenerationState::new(false, false);
+        state.mark_dirty();
+        let mut memory = checkpoint_memory(0, 63);
+        assert!(state.retain_checkpoint(&mut memory, checkpoint.len(), true));
+        let keep = prefix_to_reuse(&checkpoint, &tokens, true);
+        assert_eq!(keep, 64);
+        assert_eq!(tokens.len() - keep, 136);
+        assert_eq!(memory.suffix_removals, 0);
+        let mut changed = tokens.clone();
+        changed[40] = -1;
+        assert_eq!(prefix_to_reuse(&checkpoint, &changed, true), 40);
+    }
+
+    #[test]
+    fn unsafe_cancelled_checkpoints_never_survive_cleanup() {
+        for case in [
+            "disabled",
+            "empty",
+            "swa",
+            "missing",
+            "recurrent",
+            "hybrid",
+            "failed-decode",
+        ] {
+            let mut state = GenerationState::new(case == "recurrent", case == "hybrid");
+            state.mark_dirty();
+            if case == "failed-decode" {
+                state.require_full_clear();
+            }
+            let mut memory = checkpoint_memory(
+                if case == "swa" { 1 } else { 0 },
+                if case == "missing" { 20 } else { 95 },
+            );
+            assert!(
+                !state.retain_checkpoint(
+                    &mut memory,
+                    if case == "empty" { 0 } else { 96 },
+                    case != "disabled"
+                ),
+                "{case}"
+            );
+            assert!(memory.is_empty(), "{case}");
+            assert!(!state.dirty && !state.full_clear_required);
+            assert_eq!(memory.suffix_removals, 0);
+            assert_eq!(
+                memory.full_resets,
+                usize::from(matches!(case, "recurrent" | "hybrid" | "failed-decode")),
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_or_inexact_checkpoint_truncation_requires_full_clear() {
+        for (suffix_ok, corrupt_suffix) in [(false, false), (true, true)] {
+            let mut state = GenerationState::new(false, false);
+            state.mark_dirty();
+            let mut memory = checkpoint_memory(0, 110);
+            memory.suffix_ok = suffix_ok;
+            memory.corrupt_suffix = corrupt_suffix;
+            assert!(!state.retain_checkpoint(&mut memory, 96, true));
+            assert!(memory.is_empty());
+            assert_eq!(
+                (
+                    memory.suffix_removals,
+                    memory.logical_resets,
+                    memory.full_resets
+                ),
+                (1, 0, 1)
+            );
+            assert!(!state.dirty && !state.full_clear_required);
         }
     }
 

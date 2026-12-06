@@ -103,6 +103,7 @@ pub(super) fn short_arguments(command: Command, mut args: Args) -> Result<Args, 
         let (long, takes_value) = match flag.name.as_str() {
             "-h" => ("--help", false),
             "-d" => ("--dry-run", false),
+            "-j" => ("--json", false),
             short => short_flags(command)
                 .iter()
                 .find(|(name, _, _)| *name == short)
@@ -129,9 +130,63 @@ pub(super) fn short_arguments(command: Command, mut args: Args) -> Result<Args, 
     Ok(Args::new(normalized))
 }
 
+// Extract the common output switch before dispatch, without interpreting option
+// values or anything after the NSS terminator. List/transcribe retain their
+// existing JSON option so their result schemas and duplicate checks stay intact.
+pub(super) fn output_arguments(command: Command, mut args: Args) -> Result<(Args, bool), String> {
+    let mut remaining = Vec::new();
+    let mut json = false;
+    while let Some(argument) = args.next() {
+        if argument == "--" {
+            remaining.push(argument);
+            remaining.extend(args.rest());
+            break;
+        }
+        if let Some(flag) = Flag::parse(&argument) {
+            if matches!(flag.name.as_str(), "--json" | "-j" | "-jn") {
+                flag.switch()?;
+                if json {
+                    return Err("JSON output specified twice".into());
+                }
+                json = true;
+                if matches!(command, Command::List | Command::Transcribe) {
+                    remaining.push("--json".into());
+                }
+                continue;
+            }
+            let takes_value = short_flags(command)
+                .iter()
+                .any(|(short, long, value)| *value && (flag.name == *short || flag.name == *long))
+                || matches!(
+                    flag.name.as_str(),
+                    "-od"
+                        | "-q"
+                        | "--context"
+                        | "--batch"
+                        | "--micro-batch"
+                        | "--flash"
+                        | "--mmproj"
+                        | "--output"
+                        | "--model-dir"
+                );
+            if takes_value && flag.inline.is_none() {
+                remaining.push(argument);
+                // Preserve malformed values too: the command parser must reject
+                // them, not accidentally turn the following positional into a value.
+                if let Some(value) = args.next() {
+                    remaining.push(value);
+                }
+                continue;
+            }
+        }
+        remaining.push(argument);
+    }
+    Ok((Args::new(remaining), json))
+}
+
 fn short_flags(command: Command) -> &'static [(&'static str, &'static str, bool)] {
     match command {
-        Command::Serve | Command::Chat | Command::Launch => &[
+        Command::Acp | Command::Serve | Command::Chat | Command::Launch => &[
             ("-m", "--model", true),
             ("-p", "--path", true),
             ("-o", "--ollama", true),
@@ -377,6 +432,43 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn common_json_switch_never_consumes_option_values_or_terminated_arguments() {
+        for (command, flag) in [
+            (Command::Serve, "--model"),
+            (Command::Serve, "--context"),
+            (Command::Serve, "-od"),
+            (Command::Quantize, "-q"),
+            (Command::Fetch, "--output"),
+            (Command::Image, "--model-dir"),
+            (Command::Import, "--output"),
+        ] {
+            for arguments in [
+                vec![OsString::from(flag), "--json".into(), "tail".into()],
+                vec![OsString::from(format!("{flag}=--json")), "tail".into()],
+            ] {
+                let (remaining, json) =
+                    output_arguments(command, Args::new(arguments.clone())).unwrap();
+                assert!(!json, "{flag}");
+                assert_eq!(remaining.rest(), arguments);
+                let (remaining, json) = output_arguments(
+                    command,
+                    Args::new([OsString::from("-jn")].into_iter().chain(arguments.clone())),
+                )
+                .unwrap();
+                assert!(json, "{flag}");
+                assert_eq!(remaining.rest(), arguments);
+            }
+        }
+        for command in [Command::List, Command::Transcribe] {
+            let arguments = ["--", "--json", "-jn"].map(OsString::from);
+            let (remaining, json) =
+                output_arguments(command, Args::new(arguments.clone())).unwrap();
+            assert!(!json);
+            assert_eq!(remaining.rest(), arguments);
         }
     }
 

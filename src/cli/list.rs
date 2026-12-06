@@ -63,6 +63,7 @@ pub(super) fn parse(mut args: Args) -> Result<Action, String> {
         return Err("model filter must be at most 512 bytes without control characters".into());
     }
     Ok(Action::Run(Box::new(Plan {
+        json: config.json,
         job: Job::List(config),
         dry_run,
     })))

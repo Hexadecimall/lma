@@ -26,6 +26,7 @@ pub(super) fn parse(mut args: Args, syntax: Syntax) -> Result<Action, String> {
         Some("--all") if syntax == Syntax::Nss => {}
         Some("-a") if syntax == Syntax::Friendly => {
             return Ok(Action::Help(match command {
+                Command::Acp => ACP,
                 Command::Serve => API,
                 Command::Stop => STOP,
                 Command::Launch => LAUNCH,
@@ -43,6 +44,7 @@ pub(super) fn parse(mut args: Args, syntax: Syntax) -> Result<Action, String> {
         }
         Some("advanced") if syntax == Syntax::Nss => {
             return Ok(Action::Help(match command {
+                Command::Acp => ACP,
                 Command::Serve => API,
                 Command::Stop => STOP,
                 Command::Launch => LAUNCH,
@@ -63,6 +65,7 @@ pub(super) fn parse(mut args: Args, syntax: Syntax) -> Result<Action, String> {
         }
     }
     Ok(Action::Help(match command {
+        Command::Acp => ACP,
         Command::Serve => SERVE,
         Command::Stop => STOP,
         Command::Launch => LAUNCH,
@@ -91,6 +94,7 @@ COMMANDS
 ├─ l [FILTER]            Installed models     / nss list [FILTER]
 ├─ lh [NAME]             Pick model + target  / nss launch [NAME]
 ├─ c [NAME]              Terminal chat        / nss chat [NAME]
+├─ a [NAME]              ACP coding agent     / nss acp [NAME]
 ├─ t [OPTIONS] WAV       Whisper transcription / nss transcribe
 ├─ s [NAME]              Serve browser chat and HTTP APIs / nss serve [NAME]
 ├─ sp [-m NAME]          Stop/unload a model  / nss stop
@@ -122,15 +126,42 @@ EXAMPLES
 Root commands and flags use the first letter; collisions use first + last.
 No root aliases or long flags. Use `lma COMMAND -h`, `lma h s -a` for HTTP
 requests, or `lma nss help serve advanced`. Bare -- cannot switch syntax.
-Launch targets start clients; -ct presets only print settings.
-Downloads are explicit: `f`, API pull, or inspected desktop model installation.
-~/.lma/ holds lma-owned settings, caches and models; external weights stay in place.
+Human-readable output (including dry runs); -j opts into JSON. HTTP JSON unchanged.
+NSS also accepts --json/-jn; root uses only -j. -ct prints settings; launch runs clients.
+Downloads are explicit; ~/.lma/ holds lma state/models; external weights stay in place.
 Color is terminal-only; NO_COLOR (nonempty) or TERM=dumb disables it. JSON stays plain.
 "
 );
 
+pub(super) const ACP: &str = "\
+lma a — local ACP coding agent over stdin/stdout.
+
+USAGE
+  lma a [MODEL] [-c CONTEXT] [-g all|cpu|N] [-t THREADS]
+  lma nss acp [MODEL] [--ctx-size CONTEXT] [--gpu all|cpu|N]
+
+Runs the embedded engine without an HTTP listener or external agent software.
+Models load on the first prompt, not during discovery. Omit MODEL to select an
+installed model in the client. Standard inference/load options match lma s.
+ACP v1 supports text, embedded text context, sessions, model selection, streamed
+replies, cancellation, file tools, shell commands, and stdio MCP servers.
+Edits, commands, and MCP calls request client permission before execution.
+Plan mode only exposes read tools. Sessions are saved locally and can be
+listed, loaded, and resumed. Older context compacts automatically or with
+/compact. The full transcript is kept separately from the model context.
+Only JSON-RPC records go to stdout; diagnostics go to stderr.
+
+T3 Code: Settings > Providers > Add provider > Show more > Local ACP command.
+Choose the lma executable, add one argument: a, and name the provider LMA.
+See docs/acp.md for limits and setup. No downloads occur during model selection.
+";
+
 pub(super) const UPDATE: &str = "\
 lma u — update the installed CLI from official GitHub releases.
+
+OUTPUT
+  Human-readable by default, including dry runs. Add -j for JSON previews.
+  NSS: --json/-j or legacy -jn; root accepts only canonical -j.
 
 USAGE
   lma u                 Check latest stable release and install if newer
@@ -161,6 +192,7 @@ USAGE
 OPTIONS
   -f PATH       Modelfile to read (default: ./Modelfile in the current directory)
   -o DIR        Explicit Ollama store for resolving an installed FROM model
+  -j            JSON result or resolved preview (default: human-readable)
   -d            Parse and resolve FROM, then preview without registry writes,
                        downloads, weight loading, inference, or client execution
   -h            This help (long help flags are NSS-only)
@@ -220,6 +252,7 @@ OPTIONS
   -ht HOST              Managed host (default: 127.0.0.1)
   -p PORT               Port (default: 8080; 1..65535)
   -a KEY                API key, redacted in previews
+  -j                    JSON result or dry-run preview (default: human-readable)
   -d                    Dry run; no HTTP request or model changes
   -h                    Show this help
   NSS-only long flags: --model, --host, --port, --api-key, --dry-run, --help
@@ -235,6 +268,10 @@ lma s — local model server, browser chat, and HTTP APIs.
 With -a all/openai, open http://127.0.0.1:8080/ (or your configured port).
 Browser chat: Ctrl/Cmd+Enter sends; keys stay in memory, not browser storage.
 Ollama/llama/lma/Anthropic-only profiles show API info JSON at /, not browser chat.
+
+OUTPUT
+  Human-readable by default, including dry runs. Add -j for JSON previews.
+  NSS: --json/-j or legacy -jn; root accepts only canonical -j.
 
 USAGE
   lma s [NAME] [OPTIONS]
@@ -351,6 +388,7 @@ HTTP & CONNECTION PRESETS
       -ay KEY     Require API authentication (see advanced HTTP help)
 
 OTHER
+      -j         JSON dry-run preview or JSON client preset snippets
       -d         Preview settings; no weights loaded or server started
                         Explicit ollama: refs/-o (or -or) resolve
                         manifests/blob headers. Local-file previews: no reads.
@@ -388,6 +426,10 @@ SUPPORTED FEATURES & LIMITS
 
 pub(super) const IMPORT: &str = "\
 lma it — explicit local-only safetensors to GGUF conversion.
+
+OUTPUT
+  Human-readable by default, including dry runs. Add -j for JSON previews.
+  NSS: --json/-j or legacy -jn; root accepts only canonical -j.
 
 USAGE
   lma it -o gemma4:12b -ot models/gemma4.gguf -d
@@ -427,6 +469,10 @@ Unsupported layouts/architectures/quantization schemes remain explicit errors.
 pub(super) const LIST: &str = "\
 lma l — installed models, without loading weights or contacting a server.
 
+OUTPUT
+  Human-readable by default, including dry runs. Add -j for JSON previews.
+  NSS: --json/-j or legacy -jn; root accepts only canonical -j.
+
 USAGE
   lma l [FILTER] [OPTIONS]
   lma l
@@ -460,6 +506,10 @@ before a filter starting with '-': lma nss list -- -name.
 
 pub(crate) const LAUNCH: &str = "\
 lma lh — pick a local model and launch target (nss launch).
+
+OUTPUT
+  Human-readable by default, including dry runs. Add -j for JSON previews.
+  NSS: --json/-j or legacy -jn; root accepts only canonical -j.
 
 USAGE
   lma lh [NAME] [OPTIONS]
@@ -558,6 +608,10 @@ SUPPORTED FEATURES & LIMITS
 
 pub(crate) const CHAT: &str = "\
 lma c — open local terminal chat directly (nss chat).
+
+OUTPUT
+  Human-readable by default, including dry runs. Add -j for JSON previews.
+  NSS: --json/-j or legacy -jn; root accepts only canonical -j.
 
 USAGE
   lma c [NAME] [OPTIONS]
@@ -672,6 +726,10 @@ SUPPORTED FEATURES & LIMITS
 pub(super) const QUANTIZE: &str = "\
 lma q — smaller GGUF models, in-process.
 
+OUTPUT
+  Human-readable by default, including dry runs. Add -j for JSON previews.
+  NSS: --json/-j or legacy -jn; root accepts only canonical -j.
+
 USAGE
   lma q INPUT [OUTPUT] [OPTIONS]
   lma q model.gguf -t q4_k_m
@@ -708,7 +766,7 @@ pub(super) const NSS: &str = "\
 lma nss — no short syntax.
 
 Use the SAME embedded engine with long command names and flags.
-Use serve/server, stop, launch/lh, list, chat, transcribe, help,
+Use acp, serve/server, stop, launch/lh, list, chat, transcribe, help,
 quantize/quant, fetch, import, create, delete, update, or image/imagen/image-gen/img.
 All legacy long aliases live HERE, not at root.
 Root commands/flags use first letters, then first + last on collisions.
@@ -730,7 +788,9 @@ EXAMPLES
   lma nss create my-local --file ./Modelfile --dry-run
 
 Use `lma h s` or `lma h q` for supported options.
-NSS --dry-run works before or after the command; --help shows local help.
+NSS --dry-run and --json work before or after the command; --help shows local help.
+Previews are human-readable by default. --json/-j (legacy -jn) explicitly opts in.
+Root uses canonical -j only; -jn and all long flags remain NSS-only.
 Root uses -d, -h, and -v. Long global options belong in NSS.
 Output naming and overwrite safeguards remain active in nss mode.
 Unknown options are errors, including after --. --backend and LMA_SERVER /
@@ -951,6 +1011,10 @@ Only /v1/messages and /v1/messages/count_tokens also accept `x-api-key: KEY`.
 pub(super) const FETCH: &str = "\
 lma f — find and download public GGUF models.
 
+OUTPUT
+  Human-readable by default, including dry runs. Add -j for JSON previews.
+  NSS: --json/-j or legacy -jn; root accepts only canonical -j.
+
 USAGE
   lma f [QUERY] [OPTIONS]
   lma f -l                   # Top 50 by Hugging Face downloads; no weights fetched
@@ -1003,6 +1067,10 @@ not transfer ownership of external files or copy them into ~/.lma.
 
 pub(super) const IMAGE: &str = "\
 lma i — local Stable Diffusion 1.5 text-to-image.
+
+OUTPUT
+  Human-readable by default, including dry runs. Add -j for JSON previews.
+  NSS: --json/-j or legacy -jn; root accepts only canonical -j.
 
 USAGE
   lma i MODEL_DIR \"a watercolor fox\" [OPTIONS]

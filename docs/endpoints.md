@@ -66,7 +66,7 @@ request must select an installed model. Explicit startup `MODEL` still preloads.
 | `seed`        | Optional unsigned 32-bit integer.                                                                                                                                                                                    |
 | `stream`      | Boolean, default `false`; `true` enables SSE on `/completion`.                                                                                                                                                       |
 
-Sampling defaults inherit the selected definition where supplied; otherwise temperature is 0.8 and top-p is 0.95. Request values override stored defaults. A finite requested output budget must fit alongside the prompt within context.
+Sampling defaults inherit the selected definition where supplied; otherwise temperature is 0.8 and top-p is 0.95. Request values override stored defaults. A finite requested output budget must fit alongside the prompt within context. Text generation requires a causal model; use the embeddings endpoint for a non-causal model.
 
 ```sh
 curl http://127.0.0.1:8080/completion \

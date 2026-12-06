@@ -122,9 +122,17 @@ pub(super) fn find(root: &Path, source: &Value, name: &str) -> Option<PathBuf> {
     let root = fs::canonicalize(root).ok()?;
     let fingerprint = fingerprint(source);
     let mut folders = crate::models::discovery::default_local_dirs();
-    // Finder's cwd is not normally the source checkout; this matches the desktop
-    // library's existing build-checkout discovery without scanning the whole disk.
-    folders.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("models"));
+    // Development binaries can find checkout receipts without embedding the
+    // build machine's checkout path in installed executables.
+    if let Ok(executable) = std::env::current_exe()
+        && let Some(parent) = executable.parent()
+        && let Some(checkout) = parent
+            .ancestors()
+            .take(6)
+            .find(|directory| directory.join("Cargo.toml").is_file())
+    {
+        folders.push(checkout.join("models"));
+    }
     for folder in folders {
         if let Some(path) = resolve_receipt(
             &folder.join(filename(&fingerprint)),

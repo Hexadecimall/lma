@@ -146,6 +146,7 @@ pub(super) fn parse(mut args: Args, mut syntax: Syntax) -> Result<Action, String
             force,
         }),
         dry_run,
+        json: false,
     })))
 }
 

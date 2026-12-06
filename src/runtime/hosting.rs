@@ -153,6 +153,7 @@ fn same_resident(left: &ServeConfig, right: &ServeConfig) -> bool {
         port,
         api,
         client,
+        client_json: _,
         gpu_layers,
         context,
         threads,
@@ -218,8 +219,15 @@ fn selection_base(base: &ServeConfig) -> ServeConfig {
 
 impl Host {
     pub async fn new(config: ServeConfig) -> Result<(Router, Self), String> {
+        Self::start(config, true).await
+    }
+    /// Agent discovery must not allocate model weights before a prompt arrives.
+    pub(super) async fn new_idle(config: ServeConfig) -> Result<(Router, Self), String> {
+        Self::start(config, false).await
+    }
+    async fn start(config: ServeConfig, preload: bool) -> Result<(Router, Self), String> {
         super::server::validate_hosting(&config)?;
-        let (config, loaded) = if config.model.as_os_str().is_empty() {
+        let (config, loaded) = if config.model.as_os_str().is_empty() || !preload {
             (config, None)
         } else {
             let config = tokio::task::spawn_blocking(move || resident_config(config))
@@ -247,7 +255,9 @@ impl Host {
                 .route("/style.css", get(super::web::style))
                 .merge(super::openai_files::router(&host.base));
         }
-        Ok((app.fallback(dispatch).with_state(host.clone()), host))
+        let app = app.fallback(dispatch).with_state(host.clone());
+        let app = super::web::editor_access(app, &host.base.host)?;
+        Ok((app, host))
     }
     pub async fn shutdown(&self) -> Result<(), String> {
         let _operation = self.operations.lock().await;
@@ -2371,7 +2381,11 @@ mod tests {
                 .unwrap();
             assert_ne!(lease.as_ref().unwrap().worker.id(), worker);
             assert!(exited.is_finished());
-            assert!(same_resident(&lease.as_ref().unwrap().config, &target));
+            let expected = tokio::task::spawn_blocking(move || resident_config(target))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(same_resident(&lease.as_ref().unwrap().config, &expected));
             assert_eq!(
                 fixture_generation(&lease).await["choices"][0]["text"],
                 "hello"

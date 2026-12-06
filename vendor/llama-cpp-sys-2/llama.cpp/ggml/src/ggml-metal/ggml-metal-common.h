@@ -55,11 +55,15 @@ bool ggml_metal_op_mul_mat_use_fwht (const struct ggml_tensor * op, size_t max_t
 bool ggml_metal_op_mul_mat_use_mm   (const struct ggml_tensor * op, bool has_simdgroup_mm);
 bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm);
 
-bool ggml_metal_op_mul_mat_use_mma    (const struct ggml_tensor * op);
-bool ggml_metal_op_mul_mat_may_use_mma(const struct ggml_tensor * op); // graph structure only
+bool ggml_metal_op_mul_mat_use_mma         (const struct ggml_tensor * op);
+bool ggml_metal_op_mul_mat_may_use_mma     (const struct ggml_tensor * op); // graph structure only
+bool ggml_metal_op_mul_mat_use_mv_n2       (const struct ggml_tensor * op);
+bool ggml_metal_op_mul_mat_use_mm_small    (const struct ggml_tensor * op, bool has_tensor);
+bool ggml_metal_op_mul_mat_mm_small_can_fuse_add(const struct ggml_tensor * op);
+bool ggml_metal_op_mul_mat_mv_can_fuse_add (const struct ggml_tensor * op);
 
-// the few-row MMA kernel for a src0 type and rt src1 tiles: per 32-weight block (q4_0, q8_0 with one tile), q5_K, or the generic 64-weight chunk kernel
-enum ggml_metal_mma_kind { GGML_METAL_MMA_KIND_BLK, GGML_METAL_MMA_KIND_Q5_K, GGML_METAL_MMA_KIND_GEN };
+// the few-row MMA kernel for a src0 type and rt src1 tiles: per 32-weight block (q4_0, q8_0 with one tile), q5_K, q6_K (rt=2), or the generic 64-weight chunk kernel
+enum ggml_metal_mma_kind { GGML_METAL_MMA_KIND_BLK, GGML_METAL_MMA_KIND_Q5_K, GGML_METAL_MMA_KIND_Q6_K, GGML_METAL_MMA_KIND_GEN };
 enum ggml_metal_mma_kind ggml_metal_mul_mv_mma_kind(enum ggml_type type, int rt);
 
 // the src1 tiles of the few-row MMA kernels for mat-mul op: one 8-row tile, or two above 8 rows

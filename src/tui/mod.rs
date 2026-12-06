@@ -92,5 +92,6 @@ fn host(config: LaunchConfig) -> Result<(), String> {
     crate::runtime::run(Plan {
         job: Job::Serve(config.serve),
         dry_run: false,
+        json: false,
     })
 }

@@ -7,11 +7,14 @@ pub struct Plan {
     #[serde(flatten)]
     pub job: Job,
     pub dry_run: bool,
+    #[serde(skip)]
+    pub json: bool,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(tag = "command", content = "options", rename_all = "lowercase")]
 pub enum Job {
+    Acp(ServeConfig),
     Serve(ServeConfig),
     Stop(StopConfig),
     Quantize(QuantizeConfig),
@@ -50,6 +53,9 @@ pub struct ServeConfig {
     pub port: u16,
     pub api: String,
     pub client: String,
+    // CLI presentation only; never part of an HTTP/configuration payload.
+    #[serde(skip)]
+    pub client_json: bool,
     pub gpu_layers: u32,
     pub context: u32,
     pub threads: i32,
@@ -110,6 +116,7 @@ impl Default for ServeConfig {
             port: 8080,
             api: "all".into(),
             client: "default".into(),
+            client_json: false,
             gpu_layers: default_gpu_layers(),
             context: 4096,
             threads: default_threads(),
@@ -577,6 +584,24 @@ mod tests {
         assert!(json.get("explicit_load").is_none());
         assert_eq!(json["api_key"], "[redacted]");
         assert!(!json.to_string().contains("definition-preview-secret"));
+    }
+
+    #[test]
+    fn cli_output_flags_do_not_change_serialized_configuration() {
+        let mut config = ServeConfig::default();
+        let expected = serde_json::to_value(&config).unwrap();
+        config.client_json = true;
+        assert_eq!(serde_json::to_value(&config).unwrap(), expected);
+        let mut plan = Plan {
+            job: Job::Serve(config),
+            dry_run: true,
+            json: false,
+        };
+        let expected = serde_json::to_value(&plan).unwrap();
+        plan.json = true;
+        assert_eq!(serde_json::to_value(&plan).unwrap(), expected);
+        assert!(expected.get("json").is_none());
+        assert!(expected["options"].get("client_json").is_none());
     }
 
     #[test]

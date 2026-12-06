@@ -95,6 +95,7 @@ lma i models/sd15 "a watercolor fox" -o fox.png # Requires local SD1.5 assets
 | `lma l`      | `lma nss list`       | Installed models                      |
 | `lma lh`     | `lma nss launch`     | Model picker and terminal chat        |
 | `lma c`      | `lma nss chat`       | Terminal chat                         |
+| `lma a`      | `lma nss acp`        | ACP coding agent for editors          |
 | `lma ce`     | `lma nss create`     | Register a local Modelfile definition |
 | `lma d`      | `lma nss delete`     | Delete an installed model             |
 | `lma t`      | `lma nss transcribe` | Local Whisper transcription           |
@@ -109,6 +110,12 @@ lma i models/sd15 "a watercolor fox" -o fox.png # Requires local SD1.5 assets
 Root commands and flags have **one canonical spelling**: the first letter, or first + last letter to resolve a collision (`lh`, `ce`, `sp`, `it`). There are no long command aliases or long flags at root. Use `lma -h` / `lma -v` for help/version, not `--help`, `--version`, or `-V`. Command flags reserve `-h` for help and `-d` for dry-run. Detailed help uses `lma h s -a` or `lma nss help serve advanced`.
 
 Long commands, long flags, and legacy aliases are **NSS-only**, for example `lma nss server`, `lma nss quant`, `lma nss imagen`, and `lma nss img`. Bare `--` at root is an error, not an escape into NSS; start with `lma nss COMMAND` explicitly. Multi-letter root flags are exact names, not bundles; see the command tables below. Cargo, Python, installer, and build-helper flags are separate and unchanged.
+
+### CLI output
+
+Dry-run previews are **human-readable by default**, just like installed-model tables and transcription text. Add canonical **`-j`** when a script needs JSON: `lma s -m example -d -j`, `lma ce NAME -d -j`, or `lma sp -j`. NSS accepts `--json`, `-j`, and the legacy `-jn` spelling before or after its command; **`-jn` is NSS-only**, not a second root alias. Long flags remain NSS-only.
+
+Explicit JSON preserves the existing list (`{models, warnings}`), transcript, and preview schemas. Create/stop/delete results also support JSON. Client presets show human-readable settings summaries by default; `lma s NAME -ct zed -j` opts into JSON configuration snippets in the startup hints, not a machine-readable server log. TOML/YAML recipes retain their native formats. Keys remain redacted and human output escapes terminal control characters. This changes presentation only: dry runs remain local and do not start a host, load inference weights, download models, or execute clients. Create/import previews may still inspect the selected local assets as documented. **HTTP API JSON/NDJSON and request-level structured generation formats are unchanged.**
 
 ### Release updates
 
@@ -281,7 +288,7 @@ lma s model.gguf -ct claude-code -c 8k
 lma s -p model.gguf -a all
 ```
 
-Root `-a all|openai|anthropic|ollama` (NSS `--api`) controls routes. `lma s -ct PRESET` (NSS `serve --client`) prints a recipe, without launching clients or editing configuration/credentials. Separately, the terminal launcher's supported external CLI targets can start owned local-provider sessions; external desktop-client targets fail closed with setup-required and are not opened/configured. When API selection is omitted, Claude Code selects Anthropic; Codex/Zed/VS Code/OpenCode select OpenAI; default/custom select all. Explicit API selection wins. See **[client setup and limits](docs/clients.md)** for exact configuration, authentication, and version caveats. Function calls/results are supported protocol data; **clients execute tools and enforce permissions, never lma**. Local model quality/context still determines whether coding-agent workflows are useful; no installed-client end-to-end certification is claimed.
+Root `-a all|openai|anthropic|ollama` (NSS `--api`) controls routes. `lma s -ct PRESET` (NSS `serve --client`) prints a recipe, without launching clients or editing configuration/credentials. Separately, the terminal launcher's supported external CLI targets can start owned local-provider sessions; external desktop-client targets fail closed with setup-required and are not opened/configured. When API selection is omitted, Claude Code selects Anthropic; Codex/Zed/VS Code/OpenCode select OpenAI; default/custom select all. Explicit API selection wins. See **[client setup and limits](docs/clients.md)** for exact configuration, authentication, and version caveats. Function calls/results are supported protocol data; **HTTP clients execute tools and enforce permissions; HTTP inference never executes them**. Separately, **[ACP mode](docs/acp.md)** provides LMA’s own coding tools with client permission requests. Local model quality/context still determines whether coding-agent workflows are useful; no installed-client end-to-end certification is claimed.
 
 ## Desktop and browser chat
 
@@ -365,7 +372,7 @@ These are the canonical root flags for `lma s`, `lma c`, and `lma lh`. The backe
 | `-ht HOST`, `-pt PORT`     | Bind address; defaults `127.0.0.1` / 8080.                                                                          |
 | `-ay KEY`                  | Bearer authentication for all protected API routes, including llama/native lma and discovery.                       |
 | `-tt TARGET`, `-i`         | Launcher target and interactive setup.                                                                              |
-| `-h`, `-d`                 | Help / JSON config preview; dry-run does not load weights or serve.                                                 |
+| `-h`, `-d`                 | Help / human-readable config preview; add `-j` for JSON. Dry-run does not load weights or serve.                    |
 
 Keep loopback binding for local use. Before binding to `0.0.0.0` or another non-loopback address, configure `-ay KEY` (NSS `--api-key KEY`) and external TLS/firewall protection. `/`, `/chat.js`, `/style.css`, and `/health` remain public.
 
@@ -373,7 +380,7 @@ Keep loopback binding for local use. Before binding to `0.0.0.0` or another non-
 
 The model, inference context, and owned decode batch persist across requests. Text prefill and token generation clear/reuse that batch rather than allocate one per decode; the cache takes ownership of the tokenized prompt instead of copying each chunk. Chat/image request preparation runs on the blocking inference worker under the same single-request admission limit, rather than blocking the async executor or queuing unbounded image-decoding work.
 
-Default `--prompt-cache` conservatively reuses the **exact common token prefix of text-only prompts**, including changed suffixes and shortened prompts, when native cache state permits. This is token-identical prefix reuse, not semantic-anchor caching or recurrent/hybrid-state rollback. Identical prompts re-evaluate the final token to refresh logits; extensions decode the uncached suffix after removing stale generation tokens. If native cache retention/removal cannot safely support reuse, lma does a full prefill. Failed/cancelled generation invalidates reusable state. Image requests reset state; there is **no image caching**. Send the desired chat history each time; this is not server-managed conversation history.
+Default `--prompt-cache` reuses the **exact common token prefix of text-only prompts**, including changed suffixes and shortened prompts, when native cache state permits. A continuation can also reuse the already-evaluated part of a completed answer that appears at the same positions in its input. The final prompt token is always re-evaluated to refresh logits, and unmatched state is removed. Cancellation can retain verified prompt batches but never publishes an unfinished answer as reusable state. If retention or removal is unsafe, lma does a full prefill. This is not semantic-anchor caching, recurrent/hybrid-state rollback, image caching, or server-managed conversation history.
 
 Quantized KV (`--kv-cache q8_0` or `q4_0`, with `--flash on`) is an opt-in memory/quality/performance tradeoff, not a guaranteed speedup. Keep models that fit on the GPU resident: the normal GPU path is unchanged, and prefix reuse does not force larger caches or CPU offload.
 

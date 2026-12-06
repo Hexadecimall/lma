@@ -113,6 +113,17 @@ fn table(catalog: &ModelCatalog, style: TerminalStyle, width: Option<usize>) -> 
     text
 }
 
+fn compact_home(path: &str) -> String {
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+        && let Some(rest) = path.strip_prefix(&home)
+        && (rest.is_empty() || rest.starts_with('/'))
+    {
+        return format!("~{rest}");
+    }
+    path.to_owned()
+}
+
 fn terminal_table(rows: &[Row], style: TerminalStyle, width: usize) -> String {
     let width = width.max(1);
     let mut text = String::new();
@@ -152,7 +163,7 @@ fn terminal_table(rows: &[Row], style: TerminalStyle, width: usize) -> String {
         .map(|r| r.0.width())
         .max()
         .unwrap_or(4)
-        .clamp(4, (available / 3).max(4));
+        .clamp(4, (available / 2).max(4));
     let model_width = available - name_width;
     let header = format!(
         "{}  {}  {}  {}",
@@ -164,13 +175,14 @@ fn terminal_table(rows: &[Row], style: TerminalStyle, width: usize) -> String {
     text.push_str(&style.heading(&header));
     text.push('\n');
     for (name, source, size, model) in rows {
+        let model = compact_home(model);
         text.push_str(&style.accent(&padded(name, name_width, false)));
         text.push_str("  ");
         text.push_str(&padded(source, source_width, false));
         text.push_str("  ");
         text.push_str(&padded(size, size_width, true));
         text.push_str("  ");
-        text.push_str(&clipped(model, model_width));
+        text.push_str(&clipped(&model, model_width));
         text.push('\n');
     }
     text

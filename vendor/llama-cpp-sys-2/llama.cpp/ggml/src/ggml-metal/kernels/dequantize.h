@@ -130,18 +130,21 @@ void dequantize_q2_0_t4(device const block_q2_0 * xb, short il, thread type4 & r
 
 template <typename type4x4>
 void dequantize_q4_0(device const block_q4_0 * xb, short il, thread type4x4 & reg) {
-    device const uint16_t * qs = ((device const uint16_t *)xb + 1);
-    const float d1 = il ? (xb->d / 16.h) : xb->d;
-    const float d2 = d1 / 256.f;
-    const float md = -8.h * xb->d;
-    const ushort mask0 = il ? 0x00F0 : 0x000F;
-    const ushort mask1 = mask0 << 8;
+    device const uchar * qs = xb->qs;
+    const float d  = float(xb->d);
+    const float md = -8.f * d;
 
     float4x4 reg_f;
-
-    for (int i = 0; i < 8; i++) {
-        reg_f[i/2][2*(i%2) + 0] = d1 * (qs[i] & mask0) + md;
-        reg_f[i/2][2*(i%2) + 1] = d2 * (qs[i] & mask1) + md;
+    if (il == 0) {
+        FOR_UNROLL (int i = 0; i < 4; ++i) {
+            const uchar4 q = uchar4(*((device const packed_uchar4 *) (qs + 4 * i)));
+            reg_f[i] = fma(float4(q & 0x0F), d, md);
+        }
+    } else {
+        FOR_UNROLL (int i = 0; i < 4; ++i) {
+            const uchar4 q = uchar4(*((device const packed_uchar4 *) (qs + 4 * i)));
+            reg_f[i] = fma(float4(q >> 4), d, md);
+        }
     }
 
     reg = (type4x4) reg_f;
@@ -166,18 +169,19 @@ void dequantize_q4_0_t4(device const block_q4_0 * xb, short il, thread type4 & r
 
 template <typename type4x4>
 void dequantize_q4_1(device const block_q4_1 * xb, short il, thread type4x4 & reg) {
-    device const uint16_t * qs = ((device const uint16_t *)xb + 2);
-    const float d1 = il ? (xb->d / 16.h) : xb->d;
-    const float d2 = d1 / 256.f;
-    const float  m = xb->m;
-    const ushort mask0 = il ? 0x00F0 : 0x000F;
-    const ushort mask1 = mask0 << 8;
+    device const uchar4 * qs = (device const uchar4 *) xb->qs;
+    const float d = float(xb->d);
+    const float m = float(xb->m);
 
     float4x4 reg_f;
-
-    for (int i = 0; i < 8; i++) {
-        reg_f[i/2][2*(i%2) + 0] = ((qs[i] & mask0) * d1) + m;
-        reg_f[i/2][2*(i%2) + 1] = ((qs[i] & mask1) * d2) + m;
+    if (il == 0) {
+        FOR_UNROLL (int i = 0; i < 4; ++i) {
+            reg_f[i] = fma(float4(qs[i] & 0x0F), d, m);
+        }
+    } else {
+        FOR_UNROLL (int i = 0; i < 4; ++i) {
+            reg_f[i] = fma(float4(qs[i] >> 4), d, m);
+        }
     }
 
     reg = (type4x4) reg_f;
@@ -433,77 +437,94 @@ static inline uchar2 get_scale_min_k4_just2(int j, int k, device const uchar * q
 
 template <typename type4x4>
 void dequantize_q4_K(device const block_q4_K * xb, short il, thread type4x4 & reg) {
-    device const uchar * q = xb->qs;
+    device const uchar4 * q4 = (device const uchar4 *) (xb->qs + (il >> 2) * 32 + 16 * (il & 1));
 
-    short is = (il/4) * 2;
-    q = q + (il/4) * 32 + 16 * (il&1);
-    il = il & 3;
-    const uchar2 sc = get_scale_min_k4_just2(is, il/2, xb->scales);
-    const float d   = il < 2 ? xb->d : xb->d / 16.h;
-    const float min = xb->dmin;
-    const float dl = d * sc[0];
-    const float ml = min * sc[1];
+    const short is  = (il >> 2) * 2;
+    const short sub = il & 3;
+    const uchar2 sc = get_scale_min_k4_just2(is, sub >> 1, xb->scales);
+    const float dl  = float(xb->d) * float(sc[0]);
+    const float ml  = float(xb->dmin) * float(sc[1]);
 
-    const ushort mask = il < 2 ? 0x0F : 0xF0;
-    for (int i = 0; i < 16; ++i) {
-        reg[i/4][i%4] = dl * (q[i] & mask) - ml;
+    float4x4 reg_f;
+    if (sub < 2) {
+        FOR_UNROLL (int i = 0; i < 4; ++i) {
+            reg_f[i] = fma(float4(q4[i] & 0x0F), dl, -ml);
+        }
+    } else {
+        FOR_UNROLL (int i = 0; i < 4; ++i) {
+            reg_f[i] = fma(float4(q4[i] >> 4), dl, -ml);
+        }
     }
+
+    reg = (type4x4) reg_f;
 }
 
 template <typename type4x4>
 void dequantize_q5_K(device const block_q5_K *xb, short il, thread type4x4 & reg) {
-    device const uint8_t * q  = xb->qs;
-    device const uint8_t * qh = xb->qh;
+    device const uchar4 * q4  = (device const uchar4 *) (xb->qs + 32 * (il >> 2) + 16 * (il & 1));
+    device const uchar4 * qh4 = (device const uchar4 *) (xb->qh + 16 * (il & 1));
 
-    short is = (il/4) * 2;
-    q  = q + 32 * (il/4) + 16 * (il&1);
-    qh = qh + 16 * (il&1);
-    uint8_t ul = 1 << (il/2);
-    il = il & 3;
-    const uchar2 sc = get_scale_min_k4_just2(is, il/2, xb->scales);
-    const float d = il < 2 ? xb->d : xb->d / 16.f;
-    const float min = xb->dmin;
-    const float dl = d * sc[0];
-    const float ml = min * sc[1];
+    const short is  = (il >> 2) * 2;
+    const uint8_t ul = 1u << (il >> 1);
+    const short sub = il & 3;
+    const uchar2 sc = get_scale_min_k4_just2(is, sub >> 1, xb->scales);
+    const float dl  = float(xb->d) * float(sc[0]);
+    const float ml  = float(xb->dmin) * float(sc[1]);
 
-    const ushort mask  = il<2 ? 0x0F : 0xF0;
-    const float qh_val = il<2 ? 16.f : 256.f;
-    for (int i = 0; i < 16; ++i) {
-        reg[i/4][i%4] = dl * ((q[i] & mask) + (qh[i] & ul ? qh_val : 0)) - ml;
+    float4x4 reg_f;
+    if (sub < 2) {
+        FOR_UNROLL (int i = 0; i < 4; ++i) {
+            const uchar4 lo = q4[i] & 0x0F;
+            const uchar4 hi = select(uchar4(0), uchar4(16), (qh4[i] & ul) != 0);
+            reg_f[i] = fma(float4(lo | hi), dl, -ml);
+        }
+    } else {
+        FOR_UNROLL (int i = 0; i < 4; ++i) {
+            const uchar4 lo = q4[i] >> 4;
+            const uchar4 hi = select(uchar4(0), uchar4(16), (qh4[i] & ul) != 0);
+            reg_f[i] = fma(float4(lo | hi), dl, -ml);
+        }
     }
+
+    reg = (type4x4) reg_f;
 }
 
 template <typename type4x4>
 void dequantize_q6_K(device const block_q6_K *xb, short il, thread type4x4 & reg) {
-    const half d_all = xb->d;
-    device const uint16_t * ql = (device const uint16_t *)xb->ql;
-    device const uint16_t * qh = (device const uint16_t *)xb->qh;
-    device const int8_t * scales = (device const int8_t *)xb->scales;
+    device const uchar * ql = xb->ql + 64 * (il >> 3) + 32 * ((il >> 1) & 1) + 16 * (il & 1);
+    device const uchar * qh = xb->qh + 32 * (il >> 3) + 16 * (il & 1);
+    const float dl = float(xb->d) * float(xb->scales[il]);
+    const float ml = dl * 32.f;
 
-    ql = ql + 32*(il/8) + 16*((il/2)&1) + 8*(il&1);
-    qh = qh + 16*(il/8) + 8*(il&1);
-    float sc = scales[(il%2) + 2 * ((il/2))];
-    il = (il/2) & 3;
-
-    const uint32_t kmask1 = il>1 ? (il>2 ? 0xC0C0C0C0 : 0x30303030) : (il>0 ? 0x0C0C0C0C : 0x03030303);
-    const uint32_t kmask2 = il>1 ? 0xF0F0F0F0                       : 0x0F0F0F0F;
-    const float ml = d_all * sc * 32.f;
-    const float dl0 = d_all * sc;
-    const float dl1 = dl0 / 256.f;
-    const float dl2 = dl0 / (256.f * 256.f);
-    const float dl3 = dl0 / (256.f * 256.f * 256.f);
-    const uint8_t shr_h = il>2 ? 2 : 0;
-    const uint8_t shl_h = il>1 ? 0 : (il>0 ? 2 : 4);
-    const uint8_t shr_l = il>1 ? 4 : 0;
-    for (int i = 0; i < 4; ++i) {
-        const uint32_t  low = (ql[2*i] | (uint32_t)(ql[2*i+1] << 16)) & kmask2;
-        const uint32_t high = (qh[2*i] | (uint32_t)(qh[2*i+1] << 16)) & kmask1;
-        const uint32_t q = ((high << shl_h) >> shr_h) | (low >> shr_l);
-        reg[i][0] = dl0 *  ((half)(q & 0xFF))       - ml;
-        reg[i][1] = dl1 * ((float)(q & 0xFF00))     - ml;
-        reg[i][2] = dl2 * ((float)(q & 0xFF0000))   - ml;
-        reg[i][3] = dl3 * ((float)(q & 0xFF000000)) - ml;
+    float4x4 reg_f;
+    const short sub = (il >> 1) & 3;
+    if (sub == 0) {
+        FOR_UNROLL (int i = 0; i < 4; ++i) {
+            const uchar4 l = uchar4(*((device const packed_uchar4 *) (ql + 4 * i)));
+            const uchar4 h = uchar4(*((device const packed_uchar4 *) (qh + 4 * i)));
+            reg_f[i] = fma(float4((l & 0x0F) | ((h & 0x03) << 4)), dl, -ml);
+        }
+    } else if (sub == 1) {
+        FOR_UNROLL (int i = 0; i < 4; ++i) {
+            const uchar4 l = uchar4(*((device const packed_uchar4 *) (ql + 4 * i)));
+            const uchar4 h = uchar4(*((device const packed_uchar4 *) (qh + 4 * i)));
+            reg_f[i] = fma(float4((l & 0x0F) | ((h & 0x0C) << 2)), dl, -ml);
+        }
+    } else if (sub == 2) {
+        FOR_UNROLL (int i = 0; i < 4; ++i) {
+            const uchar4 l = uchar4(*((device const packed_uchar4 *) (ql + 4 * i)));
+            const uchar4 h = uchar4(*((device const packed_uchar4 *) (qh + 4 * i)));
+            reg_f[i] = fma(float4((l >> 4) | (h & 0x30)), dl, -ml);
+        }
+    } else {
+        FOR_UNROLL (int i = 0; i < 4; ++i) {
+            const uchar4 l = uchar4(*((device const packed_uchar4 *) (ql + 4 * i)));
+            const uchar4 h = uchar4(*((device const packed_uchar4 *) (qh + 4 * i)));
+            reg_f[i] = fma(float4((l >> 4) | ((h & 0xC0) >> 2)), dl, -ml);
+        }
     }
+
+    reg = (type4x4) reg_f;
 }
 
 template <typename type4x4>

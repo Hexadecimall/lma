@@ -1,0 +1,22 @@
+<[fim-suffix]>
+<[fim-prefix]><filename>main.cpp
+<|marker_1|>#include <iostream>
+#include <string>
+#include <vector>
+
+int totalValues(const std::vector<int>& values) {
+    int total = 0;
+    for (const int value : values) {
+        total += value;
+    }
+    return total;
+}
+<|marker_2|>int main() {
+    const std::vector<int> values{1, 2, 3, 4};
+    const std::string title = "Total";
+    const int total = totalValues(values);
+<|marker_3|>    std::cout << title << ": " << tot<|user_cursor|>
+    return 0;
+}
+<|marker_4|>
+<[fim-middle]><|marker_1|>

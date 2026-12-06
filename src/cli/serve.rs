@@ -48,10 +48,19 @@ pub(super) fn parse(mut args: Args, command: Command) -> Result<Action, String> 
             "--flash" if friendly => "--flash-attn",
             other => other,
         };
+        if command == Command::Acp
+            && matches!(
+                name,
+                "--host" | "--port" | "--api" | "--client" | "--api-key" | "--interactive"
+            )
+        {
+            return Err(format!("{name} is not used by the stdio ACP agent"));
+        }
         match name {
             "--help" | "--help-all" => {
                 flag.switch()?;
                 return Ok(Action::Help(match command {
+                    Command::Acp => help::ACP,
                     Command::Launch => help::LAUNCH,
                     Command::Chat => help::CHAT,
                     _ => help::SERVE,
@@ -62,10 +71,14 @@ pub(super) fn parse(mut args: Args, command: Command) -> Result<Action, String> 
                 dry_run = true;
             }
             "--tokens" => {
-                if !allow_missing_model {
+                if !allow_missing_model && command != Command::Acp {
                     return Err("reply tokens are configured in terminal chat (`lma c -ts N|off`); HTTP clients supply max_tokens per request".into());
                 }
-                config.chat_tokens = Some(crate::config::chat_token_limit(&args.text(&flag)?)?);
+                let limit = crate::config::chat_token_limit(&args.text(&flag)?)?;
+                if command == Command::Acp && limit == 0 {
+                    return Err("ACP reply tokens must be a positive integer".into());
+                }
+                config.chat_tokens = Some(limit);
             }
             "--target" => {
                 if !matches!(command, Command::Launch) {
@@ -270,10 +283,16 @@ pub(super) fn parse(mut args: Args, command: Command) -> Result<Action, String> 
             target,
             interactive,
         })
+    } else if command == Command::Acp {
+        Job::Acp(config)
     } else {
         Job::Serve(config)
     };
-    Ok(Action::Run(Box::new(Plan { job, dry_run })))
+    Ok(Action::Run(Box::new(Plan {
+        job,
+        dry_run,
+        json: false,
+    })))
 }
 
 fn mark_explicit_load(config: &mut ServeConfig, key: &str) {

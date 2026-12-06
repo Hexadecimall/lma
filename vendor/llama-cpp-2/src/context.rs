@@ -90,6 +90,13 @@ impl<'model> LlamaContext<'model> {
         unsafe { llama_cpp_sys_2::llama_n_ubatch(self.context.as_ptr()) }
     }
 
+    /// Returns whether the context currently uses causal attention.
+    #[must_use]
+    pub fn uses_causal_attention(&self) -> bool {
+        // SAFETY: The context pointer remains valid for this shared borrow.
+        unsafe { llama_cpp_sys_2::llama_get_causal_attn(self.context.as_ptr()) }
+    }
+
     /// Gets the size of the context.
     #[must_use]
     pub fn n_ctx(&self) -> u32 {

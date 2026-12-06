@@ -2837,7 +2837,7 @@ dependencies = [
 
 [[package]]
 name = "lma"
-version = "0.3.4"
+version = "0.3.8"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2874,7 +2874,7 @@ dependencies = [
 
 [[package]]
 name = "lma-desktop"
-version = "0.3.4"
+version = "0.3.8"
 dependencies = [
  "base64 0.22.1",
  "lma",

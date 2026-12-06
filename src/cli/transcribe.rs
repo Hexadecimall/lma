@@ -22,13 +22,13 @@ ROOT OPTIONS (canonical short flags only)
   -l CODE         Whisper language code (en, fr, zh, ...), or auto (default)
   -t N            Spectral preprocessing workers, 1..256 (default: up to 8)
   -g on|off       GPU only when compiled for Metal/macOS or CUDA; otherwise CPU
-  -j              Print text, language, and segments as JSON
+  -j              Print text, language, and segments (or the dry-run plan) as JSON
   -d              Print the plan without opening audio or loading any model
   -h              Show this help
 
 NSS OPTIONS
   lma nss transcribe accepts --model/-m, --audio/-a, --language, --threads/-t,
-  --gpu, --json, --dry-run, and --help/-h (also --help-all).
+  --gpu, --json/-j (legacy -jn), --dry-run, and --help/-h (also --help-all).
   Only NSS accepts -- as an option terminator: lma nss transcribe -m DIR -- -audio.wav
   Long flags and bare -- are not supported at root; use lma h t or lma nss help transcribe.
 
@@ -53,6 +53,7 @@ pub(super) fn parse(args: Args) -> Result<Action, String> {
     match parse_options(args)? {
         None => Ok(Action::Help(HELP)),
         Some((config, dry_run)) => Ok(Action::Run(Box::new(Plan {
+            json: config.json,
             job: Job::Transcribe(config),
             dry_run,
         }))),

@@ -43,12 +43,93 @@ pub fn render(text: &str, width: u16) -> Vec<Line<'static>> {
     let safe = sanitize(text);
     let mut lines = Vec::new();
     let mut fence: Option<(char, usize)> = None;
+    let mut in_think = false;
     for source in safe.split('\n') {
         let trimmed = source.trim_start();
         let indent = source.len() - trimmed.len();
+        if fence.is_none() && (trimmed == "<think>" || trimmed.starts_with("<think>")) {
+            in_think = true;
+            let rest = trimmed.trim_start_matches("<think>").trim();
+            lines.push(Line::styled(
+                "┌ thinking",
+                Style::default().fg(Color::DarkGray),
+            ));
+            if let Some(before_end) = rest.strip_suffix("</think>") {
+                if !before_end.is_empty() {
+                    lines.extend(wrap_spans(
+                        vec![
+                            Span::styled("│ ", Style::default().fg(Color::DarkGray)),
+                            Span::styled(
+                                before_end.to_owned(),
+                                Style::default()
+                                    .fg(Color::DarkGray)
+                                    .add_modifier(Modifier::ITALIC),
+                            ),
+                        ],
+                        width,
+                    ));
+                }
+                lines.push(Line::styled("└", Style::default().fg(Color::DarkGray)));
+                in_think = false;
+            } else if !rest.is_empty() {
+                lines.extend(wrap_spans(
+                    vec![
+                        Span::styled("│ ", Style::default().fg(Color::DarkGray)),
+                        Span::styled(
+                            rest.to_owned(),
+                            Style::default()
+                                .fg(Color::DarkGray)
+                                .add_modifier(Modifier::ITALIC),
+                        ),
+                    ],
+                    width,
+                ));
+            }
+            continue;
+        }
+        if in_think {
+            if let Some((before, after)) = source.split_once("</think>") {
+                if !before.trim().is_empty() {
+                    lines.extend(wrap_spans(
+                        vec![
+                            Span::styled("│ ", Style::default().fg(Color::DarkGray)),
+                            Span::styled(
+                                before.to_owned(),
+                                Style::default()
+                                    .fg(Color::DarkGray)
+                                    .add_modifier(Modifier::ITALIC),
+                            ),
+                        ],
+                        width,
+                    ));
+                }
+                lines.push(Line::styled("└", Style::default().fg(Color::DarkGray)));
+                in_think = false;
+                if !after.trim().is_empty() {
+                    let mut spans = Vec::new();
+                    inline(after.trim_start(), Style::default(), 0, &mut spans);
+                    lines.extend(wrap_spans(spans, width));
+                }
+            } else {
+                lines.extend(wrap_spans(
+                    vec![
+                        Span::styled("│ ", Style::default().fg(Color::DarkGray)),
+                        Span::styled(
+                            source.to_owned(),
+                            Style::default()
+                                .fg(Color::DarkGray)
+                                .add_modifier(Modifier::ITALIC),
+                        ),
+                    ],
+                    width,
+                ));
+            }
+            continue;
+        }
         if let Some((marker, count)) = fence {
             let run = trimmed.chars().take_while(|c| *c == marker).count();
             if indent <= 3 && run >= count && trimmed[run..].trim().is_empty() {
+                lines.push(Line::styled("└", Style::default().fg(Color::DarkGray)));
                 fence = None;
                 continue;
             }

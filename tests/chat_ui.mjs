@@ -65,7 +65,7 @@ await test(
         mode: "chat",
         system: "",
         coding: false,
-        max_tokens: 128,
+        max_tokens: 2048,
         temperature: 0.8,
         top_p: 0.95,
         seed: "",
@@ -171,7 +171,7 @@ await test(
         );
         assert.equal(result.endpoint, "/v1/chat/completions");
         assert.deepEqual(JSON.parse(result.json), {
-          max_tokens: 128,
+          max_tokens: 2048,
           temperature: 0.8,
           top_p: 0.95,
           stream: false,
@@ -215,7 +215,7 @@ await test(
         );
         assert.equal(result.endpoint, "/v1/completions");
         assert.deepEqual(JSON.parse(result.json), {
-          max_tokens: 128,
+          max_tokens: 2048,
           temperature: 0.8,
           top_p: 0.95,
           stream: false,
@@ -2506,10 +2506,11 @@ await test(
         assert.equal(h.posts().at(-1).url, "/v1/completions");
         assert.deepEqual(h.posts().at(-1).body, {
           model: "local-model",
-          max_tokens: 128,
+          max_tokens: 2048,
           temperature: 0.8,
           top_p: 0.95,
-          stream: false,
+          stream: true,
+          stream_options: { include_usage: true },
           prompt: "  exact raw prompt\n",
         });
         await h.respond({ choices: [{ text: "Raw result" }] });
@@ -2660,6 +2661,124 @@ await test(
           wideTable,
           "wide table fallback must not discard content",
         );
+      },
+    );
+
+    await t.test(
+      "SSE streaming renders live tokens, tracks stats, and preserves partial output on Stop",
+      async (t) => {
+        const h = await makeHarness(t);
+        const enc = new TextEncoder();
+        const streamResponse = (chunks) => {
+          let i = 0;
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: (k) => (k.toLowerCase() === "content-type" ? "text/event-stream; charset=utf-8" : null) },
+            body: {
+              getReader() {
+                return {
+                  async read() {
+                    if (i < chunks.length) return { done: false, value: enc.encode(chunks[i++]) };
+                    return { done: true, value: undefined };
+                  },
+                  releaseLock() {},
+                };
+              },
+            },
+          };
+        };
+        h.setDraft("Stream test");
+        h.send();
+        assert.equal(h.posts()[0].body.stream, true);
+        assert.deepEqual(h.posts()[0].body.stream_options, { include_usage: true });
+        h.pending()[0].resolve(
+          streamResponse([
+            'data: {"model":"local-model","choices":[{"delta":{"content":"Hello "}}]}\n\n',
+            'data: {"model":"local-model","choices":[{"delta":{"content":"world"},"finish_reason":"stop"}]}\n\n',
+            'data: {"model":"local-model","choices":[],"usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6}}\n\n',
+            "data: [DONE]\n\n",
+          ]),
+        );
+        await flush();
+        await flush();
+        assert.equal(h.messages().length, 2);
+        assert.match(h.messages()[1].textContent, /Hello world/);
+        assert.match(h.messages()[1].querySelector(".message-stats").textContent, /TTFT/);
+        assert.match(h.messages()[1].querySelector(".message-stats").textContent, /tok\/s/);
+        assert.match(h.messages()[1].querySelector(".message-stats").textContent, /2 output tokens/);
+      },
+    );
+
+    await t.test(
+      "Markdown renders collapsible <think> blocks, rich inline formatting, and safe syntax highlighting",
+      async (t) => {
+        await makeHarness(t);
+        const rustCode = 'fn main() {\n  // comment\n  let x = 42;\n  println!("hi");\n}';
+        const fragment = renderMarkdown(
+          [
+            "<think>",
+            "Step 1: check `x`",
+            "</think>",
+            "Answer with *italic*, ~~strike~~, and **bold**.",
+            "",
+            "---",
+            "",
+            "```rust",
+            rustCode,
+            "```",
+          ].join("\n"),
+        );
+        const think = fragment.querySelector(".think-block");
+        assert.ok(think);
+        assert.equal(think.open, false);
+        assert.equal(think.querySelector(".think-summary").textContent, "Thought process");
+        assert.equal(fragment.querySelectorAll("em").length, 1);
+        assert.equal(fragment.querySelectorAll("del").length, 1);
+        assert.equal(fragment.querySelectorAll("hr").length, 1);
+        const codeEl = fragment.querySelector(".code-block").querySelector("code");
+        assert.equal(codeEl.textContent, rustCode);
+        assert.ok(codeEl.querySelectorAll(".tok-kw").length >= 2);
+        assert.ok(codeEl.querySelectorAll(".tok-com").length === 1);
+        assert.ok(codeEl.querySelectorAll(".tok-str").length === 1);
+        assert.ok(codeEl.querySelectorAll(".tok-num").length === 1);
+
+        const openThink = renderMarkdown("<think>\nStill thinking...");
+        assert.equal(openThink.querySelector(".think-block").open, true);
+        assert.equal(openThink.querySelector(".think-summary").textContent, "Thinking…");
+      },
+    );
+
+    await t.test(
+      "browser model switcher, Enter-to-send, theme toggle and Cmd+K shortcut work cleanly",
+      async (t) => {
+        const h = await makeHarness(t, { autoConnect: false });
+        await h.respond({ data: [{ id: "model-a" }, { id: "model-b" }] });
+        assert.equal(h.get("web-model-select").hidden, false);
+        assert.equal(h.get("web-model-select").children.length, 2);
+        h.get("web-model-select").value = "model-b";
+        h.get("web-model-select").emit("change");
+        assert.equal(h.get("model-status").textContent, "model-b");
+
+        h.setDraft("Sent via Enter");
+        const shiftEnter = h.get("prompt").emit("keydown", { key: "Enter", shiftKey: true });
+        assert.equal(shiftEnter.defaultPrevented, false);
+        assert.equal(h.posts().length, 0);
+        const enter = h.get("prompt").emit("keydown", { key: "Enter" });
+        assert.equal(enter.defaultPrevented, true);
+        assert.equal(h.posts().length, 1);
+        assert.equal(h.posts()[0].body.model, "model-b");
+        await h.respond(completion("Got it"));
+
+        assert.equal(h.document.body.classList.contains("light-theme"), false);
+        h.get("theme-toggle").click();
+        assert.equal(h.document.body.classList.contains("light-theme"), true);
+        h.get("theme-toggle").click();
+        assert.equal(h.document.body.classList.contains("light-theme"), false);
+
+        assert.equal(h.get("chat-count").textContent, "1");
+        h.document.emit("keydown", { key: "k", metaKey: true });
+        assert.equal(h.get("chat-count").textContent, "2");
       },
     );
   },

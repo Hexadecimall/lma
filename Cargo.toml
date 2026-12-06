@@ -1,6 +1,6 @@
 [package]
 name = "lma"
-version = "0.3.4"
+version = "0.3.8"
 edition = "2024"
 rust-version = "1.89"
 # build.rs is a standalone release launcher, not a recursive Cargo build hook.
@@ -63,6 +63,7 @@ tokio = { version = "1", features = [
     "time",
     "fs",
     "io-util",
+    "process",
 ] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

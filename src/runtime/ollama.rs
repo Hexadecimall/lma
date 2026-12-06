@@ -585,7 +585,7 @@ fn complete(
 
 // Gregorian civil date from UTC epoch days. No local timezone or fabricated
 // timestamps; the dependency set intentionally has no date/time formatting crate.
-fn timestamp(time: SystemTime) -> String {
+pub(super) fn timestamp(time: SystemTime) -> String {
     let elapsed = time.duration_since(UNIX_EPOCH).unwrap_or_default();
     let seconds = elapsed.as_secs();
     let z = (seconds / 86400) as i64 + 719468;

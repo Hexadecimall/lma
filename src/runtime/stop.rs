@@ -2,7 +2,7 @@
 use crate::config::StopConfig;
 use std::time::Duration;
 
-pub(super) fn run(config: StopConfig) -> Result<(), String> {
+pub(super) fn run(config: StopConfig, json: bool) -> Result<(), String> {
     if !matches!(config.host.as_str(), "127.0.0.1" | "localhost" | "::1") {
         return Err("stop requires a loopback host; no remote host is contacted".into());
     }
@@ -37,6 +37,13 @@ pub(super) fn run(config: StopConfig) -> Result<(), String> {
             response.text().unwrap_or_default()
         ));
     }
-    println!("Model unloaded.");
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({"status": "success", "model": config.model})
+        );
+    } else {
+        println!("Model unloaded.");
+    }
     Ok(())
 }

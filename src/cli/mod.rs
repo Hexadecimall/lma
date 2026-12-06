@@ -31,6 +31,7 @@ pub(super) enum Syntax {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Command {
+    Acp,
     Serve,
     Stop,
     Launch,
@@ -75,6 +76,7 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Action, St
 
 fn command_named(command: &OsStr) -> Option<Command> {
     match command.to_str()? {
+        "a" => Some(Command::Acp),
         "s" => Some(Command::Serve),
         "sp" => Some(Command::Stop),
         "lh" => Some(Command::Launch),
@@ -94,6 +96,7 @@ fn command_named(command: &OsStr) -> Option<Command> {
 
 pub(super) fn nss_command_named(command: &OsStr) -> Option<Command> {
     match command.to_str()? {
+        "acp" => Some(Command::Acp),
         "serve" | "server" => Some(Command::Serve),
         "stop" => Some(Command::Stop),
         "launch" | "lh" => Some(Command::Launch),
@@ -116,8 +119,11 @@ fn parse_command(command: Command, args: Args, syntax: Syntax) -> Result<Action,
         Syntax::Friendly => short_arguments(command, args)?,
         Syntax::Nss => args,
     };
-    match command {
-        Command::Serve | Command::Launch | Command::Chat => serve::parse(args, command),
+    let (args, json) = args::output_arguments(command, args)?;
+    let mut action = match command {
+        Command::Acp | Command::Serve | Command::Launch | Command::Chat => {
+            serve::parse(args, command)
+        }
         Command::Stop => stop::parse(args),
         Command::Quantize => quantize::parse(args, syntax),
         Command::Fetch => fetch::parse(args),
@@ -128,7 +134,11 @@ fn parse_command(command: Command, args: Args, syntax: Syntax) -> Result<Action,
         Command::Delete => delete::parse(args),
         Command::Transcribe => transcribe::parse(args),
         Command::Update => update::parse(args),
+    }?;
+    if let Action::Run(plan) = &mut action {
+        plan.json |= json;
     }
+    Ok(action)
 }
 
 fn unsupported(option: &str) -> String {
@@ -154,13 +164,14 @@ mod tests {
     }
 
     const ROOT_COMMANDS: &[&str] = &[
-        "s", "sp", "lh", "l", "c", "q", "f", "i", "it", "ce", "d", "t", "u",
+        "a", "s", "sp", "lh", "l", "c", "q", "f", "i", "it", "ce", "d", "t", "u",
     ];
 
     #[test]
     fn canonical_root_commands_route_directly_to_the_correct_jobs() {
         use crate::config::Job;
         for (argv, expected) in [
+            (vec!["a", "-m", "model.gguf", "-d"], "acp"),
             (vec!["s", "-m", "model.gguf", "-d"], "serve"),
             (vec!["sp", "-m", "local:latest", "-d"], "stop"),
             (vec!["u", "-c", "-d"], "update"),
@@ -193,6 +204,7 @@ mod tests {
             let parsed = plan(&argv);
             assert!(parsed.dry_run, "{argv:?}");
             let actual = match parsed.job {
+                Job::Acp(_) => "acp",
                 Job::Serve(_) => "serve",
                 Job::Stop(_) => "stop",
                 Job::Launch(config) => {

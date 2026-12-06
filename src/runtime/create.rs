@@ -63,22 +63,28 @@ fn prepare_at(config: &CreateConfig, root: &Path) -> Result<(Definition, Entry),
     ))
 }
 
-pub(super) fn run(config: CreateConfig, dry_run: bool) -> Result<(), String> {
+pub(super) fn run(config: CreateConfig, dry_run: bool, json: bool) -> Result<(), String> {
     let root = models::discovery::default_models_dir()?;
     let (definition, entry) = prepare_at(&config, &root)?;
     if dry_run {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
+        super::print_output(
+            &serde_json::json!({
                 "command":"create", "dry_run":true, "model":registry::name(&config.model)?,
                 "file":config.file, "weights":entry.path, "projector":entry.projector,
                 "definition":definition,
-            }))
-            .map_err(|error| error.to_string())?
-        );
+            }),
+            json,
+        )?;
     } else {
         let label = registry::put_definition(&root, &config.model, entry, definition)?;
-        println!("{}", serde_json::json!({"status":"success", "model":label}));
+        if json {
+            println!("{}", serde_json::json!({"status":"success", "model":label}));
+        } else {
+            println!(
+                "Created model profile {}.",
+                crate::terminal_style::safe(&label)
+            );
+        }
     }
     Ok(())
 }

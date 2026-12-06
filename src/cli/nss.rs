@@ -6,6 +6,7 @@ use super::{
 
 pub(super) fn parse(mut args: Args) -> Result<Action, String> {
     let mut dry_run = false;
+    let mut json = false;
     while let Some(argument) = args.next() {
         if argument == "help" {
             return help::parse(args, Syntax::Nss);
@@ -14,6 +15,9 @@ pub(super) fn parse(mut args: Args) -> Result<Action, String> {
             let mut arguments = args.rest();
             if dry_run {
                 arguments.insert(0, "--dry-run".into());
+            }
+            if json {
+                arguments.insert(0, "--json".into());
             }
             return parse_command(command, Args::new(arguments), Syntax::Nss);
         }
@@ -27,6 +31,14 @@ pub(super) fn parse(mut args: Args) -> Result<Action, String> {
                     flag.switch()?;
                     return Ok(Action::Version);
                 }
+                "--json" | "-j" | "-jn" => {
+                    flag.switch()?;
+                    if json {
+                        return Err("JSON output specified twice".into());
+                    }
+                    json = true;
+                    continue;
+                }
                 "--dry-run" => {
                     flag.switch()?;
                     dry_run = true;
@@ -35,11 +47,11 @@ pub(super) fn parse(mut args: Args) -> Result<Action, String> {
                 _ => {}
             }
         }
-        return Err("use `lma nss [--dry-run] serve|stop|launch|list|chat|transcribe|help|quantize|fetch|import|create|delete|update|image ...` or `lma h nss`; root short commands are disabled in nss (except the legacy lh alias)".into());
+        return Err("use `lma nss [--dry-run] [--json] acp|serve|stop|launch|list|chat|transcribe|help|quantize|fetch|import|create|delete|update|image ...` or `lma h nss`; root short commands are disabled in nss (except the legacy lh alias)".into());
     }
-    if dry_run {
+    if dry_run || json {
         Err(
-            "nss needs a command: serve, stop, launch, list, chat, transcribe, help, quantize, fetch, import, create, delete, update, or image"
+            "nss needs a command: acp, serve, stop, launch, list, chat, transcribe, help, quantize, fetch, import, create, delete, update, or image"
                 .into(),
         )
     } else {

@@ -1,3 +1,4 @@
+mod acp;
 mod chat;
 pub mod clients;
 mod compat;
@@ -8,6 +9,7 @@ mod expert_history;
 mod generation_controls;
 mod hosting;
 mod imagegen;
+mod greedy;
 mod inference;
 pub(crate) mod launch;
 mod list;
@@ -18,8 +20,6 @@ mod openai;
 mod openai_files;
 pub mod quantize;
 pub mod server;
-// Candidate-history prototype only; verified batched decoding is not integrated.
-#[cfg(test)]
 mod speculation;
 mod stop;
 mod tools;
@@ -29,6 +29,7 @@ use crate::config::{Job, Plan, ServeConfig};
 
 pub fn run(mut plan: Plan) -> Result<(), String> {
     if let Job::Serve(config) = &mut plan.job {
+        config.client_json = plan.json;
         let explicit_ollama = config
             .model
             .to_str()
@@ -48,24 +49,28 @@ pub fn run(mut plan: Plan) -> Result<(), String> {
         let Job::Create(config) = plan.job else {
             unreachable!()
         };
-        return create::run(config, plan.dry_run);
+        return create::run(config, plan.dry_run, plan.json);
     }
     if let Job::Import(config) = &plan.job
         && plan.dry_run
     {
         let preview = crate::import::preview(config)?;
-        println!("{}", serde_json::to_string_pretty(&serde_json::json!({"command":"import", "dry_run":true, "options":config, "summary":preview})).map_err(|e| e.to_string())?);
+        print_output(
+            &serde_json::json!({"command":"import", "dry_run":true, "options":config, "summary":preview}),
+            plan.json,
+        )?;
         return Ok(());
     }
     if plan.dry_run {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&plan)
-                .map_err(|error| format!("cannot preview configuration: {error}"))?
-        );
+        print_output(&plan, plan.json)?;
         return Ok(());
     }
     match plan.job {
+        Job::Acp(config) => tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| format!("cannot start async runtime: {error}"))?
+            .block_on(acp::run(config)),
         Job::Serve(config) => tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -77,14 +82,14 @@ pub fn run(mut plan: Plan) -> Result<(), String> {
             eprintln!("Wrote {}", output.display());
             Ok(())
         }
-        Job::Stop(config) => stop::run(config),
+        Job::Stop(config) => stop::run(config, plan.json),
         Job::Fetch(config) => crate::fetch::run(config),
         Job::Image(config) => imagegen::run(config),
         Job::Launch(config) => crate::tui::run(config),
         Job::List(config) => list::run(config),
         Job::Import(config) => crate::import::run(config),
-        Job::Create(config) => create::run(config, false),
-        Job::Delete(config) => delete::run(config),
+        Job::Create(config) => create::run(config, false, plan.json),
+        Job::Delete(config) => delete::run(config, plan.json),
         Job::Update(config) => crate::update::run(config),
         Job::Transcribe(config) => {
             let transcript = crate::speech::transcribe(config.options())?;
@@ -99,6 +104,76 @@ pub fn run(mut plan: Plan) -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+/// CLI presentation only. Serializing first preserves each configuration's
+/// existing secret redaction and keeps the explicit JSON schemas unchanged.
+fn print_output(value: &impl serde::Serialize, json: bool) -> Result<(), String> {
+    let value = serde_json::to_value(value)
+        .map_err(|error| format!("cannot preview configuration: {error}"))?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&value).map_err(|error| error.to_string())?
+        );
+    } else {
+        let command = value
+            .get("command")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("command");
+        println!("Dry run: {}", crate::terminal_style::safe(command));
+        let mut fields = value;
+        if let Some(fields) = fields.as_object_mut() {
+            fields.remove("command");
+            fields.remove("dry_run");
+        }
+        print!("{}", human_fields(&fields));
+    }
+    Ok(())
+}
+
+pub(crate) fn human_fields(value: &serde_json::Value) -> String {
+    use crate::terminal_style::safe;
+    use serde_json::Value;
+
+    fn field(output: &mut String, label: &str, value: &Value, indent: usize) {
+        output.push_str(&" ".repeat(indent));
+        output.push_str(&safe(label));
+        output.push(':');
+        match value {
+            Value::Object(values) if !values.is_empty() => {
+                output.push('\n');
+                for (key, value) in values {
+                    field(output, key, value, indent + 2);
+                }
+            }
+            Value::Array(values) if !values.is_empty() => {
+                output.push('\n');
+                for (index, value) in values.iter().enumerate() {
+                    field(output, &format!("item {}", index + 1), value, indent + 2);
+                }
+            }
+            _ => {
+                output.push(' ');
+                output.push_str(&match value {
+                    Value::String(text) => safe(text),
+                    Value::Null | Value::Array(_) | Value::Object(_) => "(none)".into(),
+                    _ => value.to_string(),
+                });
+                output.push('\n');
+            }
+        }
+    }
+
+    let mut output = String::new();
+    if let Value::Object(values) = value {
+        for (key, value) in values {
+            field(&mut output, key, value, 0);
+        }
+    } else {
+        field(&mut output, "value", value, 0);
+    }
+    output
 }
 
 pub(crate) fn resolve_model(config: &mut ServeConfig) -> Result<(), String> {

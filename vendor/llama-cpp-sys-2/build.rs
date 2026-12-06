@@ -476,6 +476,17 @@ fn main() {
 
     let (target_os, target_triple) =
         parse_target_os().unwrap_or_else(|t| panic!("Failed to parse target os {t}"));
+    // cmake disables cc's Cargo metadata. Track native compiler options here so
+    // changing C flags cannot silently reuse a differently configured archive.
+    for variable in ["CC", "CXX", "AR", "CFLAGS", "CXXFLAGS", "ARFLAGS"] {
+        println!("cargo:rerun-if-env-changed={variable}");
+        for prefix in ["HOST", "TARGET"] {
+            println!("cargo:rerun-if-env-changed={prefix}_{variable}");
+        }
+        for target in [&target_triple, &target_triple.replace('-', "_")] {
+            println!("cargo:rerun-if-env-changed={variable}_{target}");
+        }
+    }
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
 
     let target_dir = get_cargo_target_dir().unwrap();
@@ -1238,11 +1249,12 @@ fn main() {
         println!("cargo:backends_dir={}", out_dir.join("backends").display());
     }
 
-    // General
+    // Reconfigure when Cargo reruns this script: a retained CMakeCache must not
+    // hide changed compiler options or path-remapping flags.
     config
         .profile(&profile)
         .very_verbose(std::env::var("CMAKE_VERBOSE").is_ok()) // Not verbose by default
-        .always_configure(false);
+        .always_configure(true);
 
     let build_dir = config.build();
 

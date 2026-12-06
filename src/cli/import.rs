@@ -73,6 +73,7 @@ pub(super) fn parse(mut args: Args) -> Result<Action, String> {
             output,
         }),
         dry_run,
+        json: false,
     })))
 }
 

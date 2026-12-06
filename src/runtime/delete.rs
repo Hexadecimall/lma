@@ -2,7 +2,7 @@
 use crate::config::DeleteConfig;
 use std::io::{self, BufRead, IsTerminal, Write};
 
-pub(super) fn run(config: DeleteConfig) -> Result<(), String> {
+pub(super) fn run(config: DeleteConfig, json: bool) -> Result<(), String> {
     let stdin = io::stdin();
     let stderr = io::stderr();
     confirm_deletion(
@@ -18,11 +18,16 @@ pub(super) fn run(config: DeleteConfig) -> Result<(), String> {
         config.source.as_deref(),
         config.ollama_dir.as_deref(),
     )?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&result)
-            .map_err(|error| format!("cannot serialize model deletion result: {error}"))?
-    );
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&result)
+                .map_err(|error| format!("cannot serialize model deletion result: {error}"))?
+        );
+    } else {
+        println!("Model deletion result:");
+        print!("{}", super::human_fields(&result));
+    }
     Ok(())
 }
 

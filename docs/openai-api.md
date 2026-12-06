@@ -5,6 +5,10 @@ Enable `lma s -a openai` or the default `all` profile. The base URL is
 key only for SDKs that require one when server authentication is disabled.
 Installed model IDs come from `GET /v1/models`. No model download is implicit.
 
+## Connect a browser editor
+
+A loopback server can allow one browser origin with `LMA_ZED_ORIGIN`. Enter the editor’s exact origin with its scheme and optional port. For example, `LMA_ZED_ORIGIN=https://editor.example lma s MODEL` allows that site to list installed models and stream chat. Bearer authentication still applies. The browser may ask for local network permission.
+
 This is a **local inference API, not all OpenAI cloud services or every parameter
 combination**. Unsupported functionality returns an error rather than a simulated
 success. Generation uses the in-process native engine, including multiple choices,
@@ -252,6 +256,17 @@ bound, an additional waiter, or ordinary concurrent generation can still return 
 
 This fixes the brief post-cancellation busy window server-side; clients should
 still handle standard overload responses rather than retry indefinitely.
+
+With prompt caching enabled, ordinary-attention text models retain verified
+prefill across cancellation, including fully completed batches of a partially
+processed prompt. Cleanup removes unfinished generated suffixes and checks native
+positions before admitting reuse. The next request still matches actual token
+IDs and re-evaluates its final prompt token to refresh logits; no answer is
+replayed. Failed native decodes, unsafe/unsupported suffix removal, rolled-out
+prefixes, images and recurrent/hybrid state retain conservative invalidation.
+This reduces repeated prefill in cancellation-heavy edit prediction without
+changing requested output limits, sampling, model placement or admission rules.
+It is not a measured 2–3× decode-throughput claim.
 
 ## Local Files integration
 

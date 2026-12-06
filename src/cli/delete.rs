@@ -18,6 +18,7 @@ ROOT OPTIONS (canonical short flags only)
   -o OLLAMA_DIR   Ollama store directory (not a source selector)
   -y              Skip confirmation; required when stdin is not a terminal
   -d              Preview arguments only; do not resolve or delete anything
+  -j              JSON result or preview (default: human-readable)
   -h              Show this help
 
 NSS EXAMPLES
@@ -27,7 +28,7 @@ NSS EXAMPLES
   lma nss delete --help-all
 
 NSS OPTIONS
-  --model/-m, --source, --ollama-dir, --yes, --dry-run,
+  --model/-m, --source, --ollama-dir, --yes, --dry-run, --json/-j (legacy -jn),
   --help/-h, and --help-all. Values support FLAG=VALUE, including values
   starting with '-'. Supply MODEL once, either positionally or with -m.
   Long commands/options are NSS-only; use lma h d or lma nss help delete.
@@ -49,8 +50,9 @@ SAFETY AND OUTPUT
   aliasDeleted describes the selected alias; deletedAliases lists all removed
   registrations. Check registryCleanupComplete and warnings for metadata failures.
   Dry-run prints the Plan: an argument preview, NOT a resolved file list or a
-  guarantee that the selected model exists or is deletable. Success prints the
-  existing deletion result as pretty JSON. Nothing is downloaded or queried
+  guarantee that the selected model exists or is deletable. Results and previews
+  are human-readable by default; -j prints the existing JSON schemas.
+  Nothing is downloaded or queried
   over the network.
   ~/.lma/models is lma's default download/registry location, not an ownership
   claim over Ollama, LM Studio, or external files referenced by an alias.
@@ -150,6 +152,7 @@ pub(super) fn parse(mut args: Args) -> Result<Action, String> {
             yes,
         }),
         dry_run,
+        json: false,
     })))
 }
 

@@ -70,6 +70,7 @@ pub(super) fn parse(mut args: Args) -> Result<Action, String> {
     Ok(Action::Run(Box::new(Plan {
         job: Job::Stop(config),
         dry_run,
+        json: false,
     })))
 }
 

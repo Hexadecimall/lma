@@ -64,6 +64,7 @@ pub(super) fn parse(mut args: Args) -> Result<Action, String> {
             ollama_dir,
         }),
         dry_run,
+        json: false,
     })))
 }
 

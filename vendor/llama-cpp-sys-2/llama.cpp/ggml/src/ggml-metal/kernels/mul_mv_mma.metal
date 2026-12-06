@@ -603,6 +603,163 @@ MUL_MV_MMA_GEN("q4_1", block_q4_1, 2,     dequantize_q4_1)
 MUL_MV_MMA_GEN("q5_0", block_q5_0, 2,     dequantize_q5_0)
 MUL_MV_MMA_GEN("q5_1", block_q5_1, 2,     dequantize_q5_1)
 MUL_MV_MMA_GEN("q4_K", block_q4_K, QK_NL, dequantize_q4_K)
-MUL_MV_MMA_GEN("q6_K", block_q6_K, QK_NL, dequantize_q6_K)
+
+// q6_K with rt=1 keeps the generic kernel; rt=2 uses the specialized double-buffered 16-elem half2 MMA kernel below
+template [[host_name("kernel_mul_mv_mma_q6_K_f32_nt1_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_gen<1, 1, block_q6_K, QK_NL, dequantize_q6_K>;
+template [[host_name("kernel_mul_mv_mma_q6_K_f32_nt2_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_gen<2, 1, block_q6_K, QK_NL, dequantize_q6_K>;
+template [[host_name("kernel_mul_mv_mma_q6_K_f32_nt4_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_gen<4, 1, block_q6_K, QK_NL, dequantize_q6_K>;
+
+constexpr constant static half mma_f16_1056 = 1056.0h;
+
+struct mul_mv_mma_q6_K_a {
+    uint ql0;
+    uint ql1;
+    uint qh;
+    int8_t sc[4];
+    half d;
+};
+
+template<short NT>
+inline void load_q6_K_mma_a(device const block_q6_K * const x[NT], int ip, short fn, thread mul_mv_mma_q6_K_a * a) {
+    const int blk = ip >> 2;
+    const short h  = (ip >> 1) & 1;
+    const short sb = ip & 1;
+    const short off_l = 64*h + 16*sb + 2*fn;
+    const short off_h = 32*h + 16*sb + 2*fn;
+    const short is    =  8*h + sb;
+    FOR_UNROLL (short t = 0; t < NT; ++t) {
+        device const block_q6_K * xb = x[t] + blk;
+        ushort2 l0 = ushort2(*((device const packed_ushort2 *)(xb->ql + off_l)));
+        ushort2 l1 = ushort2(*((device const packed_ushort2 *)(xb->ql + off_l + 32)));
+        ushort2 hh = ushort2(*((device const packed_ushort2 *)(xb->qh + off_h)));
+        a[t].ql0   = as_type<uint>(l0);
+        a[t].ql1   = as_type<uint>(l1);
+        a[t].qh    = as_type<uint>(hh);
+        a[t].sc[0] = xb->scales[is + 0];
+        a[t].sc[1] = xb->scales[is + 2];
+        a[t].sc[2] = xb->scales[is + 4];
+        a[t].sc[3] = xb->scales[is + 6];
+        a[t].d     = xb->d;
+    }
+}
+
+template<short RT>
+inline void load_q6_K_mma_b(device const float2 * const y[RT][2], int ip, thread float2 (*xs)[2][4]) {
+    const int blk = ip >> 2;
+    const short h  = (ip >> 1) & 1;
+    const short sb = ip & 1;
+    const int base = (blk * 256 + 128*h + 16*sb) / 2;
+    FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
+        FOR_UNROLL (short e = 0; e < 2; ++e) {
+            xs[rt][e][0] = y[rt][e][base +  0];
+            xs[rt][e][1] = y[rt][e][base + 16];
+            xs[rt][e][2] = y[rt][e][base + 32];
+            xs[rt][e][3] = y[rt][e][base + 48];
+        }
+    }
+}
+
+template<short NT, short RT>
+kernel void kernel_mul_mv_mma_q6_K_f32(
+        constant ggml_metal_kargs_mul_mv_ext & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        device const char * src2,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    const short NSG = FC_mul_mv_mma_nsg;
+    const mul_mv_mma_tile tile = mul_mv_mma_tile_init<NT, RT>(args, tgpig, tiisg);
+
+    device const block_q6_K * x[NT];
+    FOR_UNROLL (short t = 0; t < NT; ++t) {
+        x[t] = (device const block_q6_K *) mul_mv_mma_src0_row(tile, args, src0, t);
+    }
+
+    device const float2 * y[RT][2];
+    FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
+        FOR_UNROLL (short e = 0; e < 2; ++e) {
+            y[rt][e] = (device const float2 *) (mul_mv_mma_src1_row(tile, args, src1, rt, e) + 2*tile.fm);
+        }
+    }
+
+    float acc[RT][NT][2] = {};
+    const int np = FC_mul_mv_mma_ne00 / 64;
+
+    mul_mv_mma_q6_K_a an[NT];
+    float2 xn[RT][2][4];
+
+    const int ip0 = min((int) sgitg, np - 1);
+    load_q6_K_mma_a<NT>(x, ip0, tile.fn, an);
+    load_q6_K_mma_b<RT>(y, ip0, xn);
+
+    for (int ip = sgitg; ip < np; ip += NSG) {
+        mul_mv_mma_q6_K_a ac[NT];
+        float2 xs[RT][2][4];
+        FOR_UNROLL (short t = 0; t < NT; ++t) ac[t] = an[t];
+        FOR_UNROLL (short rt = 0; rt < RT; ++rt)
+            FOR_UNROLL (short e = 0; e < 2; ++e)
+                FOR_UNROLL (short g = 0; g < 4; ++g) xs[rt][e][g] = xn[rt][e][g];
+
+        const int ipn = min(ip + NSG, np - 1);
+        load_q6_K_mma_a<NT>(x, ipn, tile.fn, an);
+        load_q6_K_mma_b<RT>(y, ipn, xn);
+
+        simdgroup_float8x8 mb[RT][4][2];
+        FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
+            FOR_UNROLL (short g = 0; g < 4; ++g) {
+                mb[rt][g][0].thread_elements()[0] = xs[rt][0][g].x;
+                mb[rt][g][0].thread_elements()[1] = xs[rt][1][g].x;
+                mb[rt][g][1].thread_elements()[0] = xs[rt][0][g].y;
+                mb[rt][g][1].thread_elements()[1] = xs[rt][1][g].y;
+            }
+        }
+
+        FOR_UNROLL (short t = 0; t < NT; ++t) {
+            const float d = float(ac[t].d);
+            const ushort2 l0 = as_type<ushort2>(ac[t].ql0);
+            const ushort2 l1 = as_type<ushort2>(ac[t].ql1);
+            const ushort2 hh = as_type<ushort2>(ac[t].qh);
+
+            half2 a[4][2];
+            a[0][0] = mul_mv_mma_1024_plus(( l0       & 0x000F) | (( hh       & 0x0003) << 4)) - mma_f16_1056;
+            a[0][1] = mul_mv_mma_1024_plus(((l0 >> 8) & 0x000F) | (((hh >> 8) & 0x0003) << 4)) - mma_f16_1056;
+            a[1][0] = mul_mv_mma_1024_plus(( l1       & 0x000F) | (( hh       & 0x000C) << 2)) - mma_f16_1056;
+            a[1][1] = mul_mv_mma_1024_plus(((l1 >> 8) & 0x000F) | (((hh >> 8) & 0x000C) << 2)) - mma_f16_1056;
+            a[2][0] = mul_mv_mma_1024_plus(((l0 >> 4) & 0x000F) | (  hh       & 0x0030      )) - mma_f16_1056;
+            a[2][1] = mul_mv_mma_1024_plus(((l0 >>12) & 0x000F) | (( hh >> 8) & 0x0030      )) - mma_f16_1056;
+            a[3][0] = mul_mv_mma_1024_plus(((l1 >> 4) & 0x000F) | (( hh       & 0x00C0) >> 2)) - mma_f16_1056;
+            a[3][1] = mul_mv_mma_1024_plus(((l1 >>12) & 0x000F) | (((hh >> 8) & 0x00C0) >> 2)) - mma_f16_1056;
+
+            FOR_UNROLL (short g = 0; g < 4; ++g) {
+                simdgroup_float8x8 mp[RT];
+                FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
+                    mp[rt] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+                }
+                FOR_UNROLL (short s = 0; s < 2; ++s) {
+                    simdgroup_half8x8 ma;
+                    ma.thread_elements()[0] = a[g][s].x;
+                    ma.thread_elements()[1] = a[g][s].y;
+                    FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
+                        simdgroup_multiply_accumulate(mp[rt], ma, mb[rt][g][s], mp[rt]);
+                    }
+                }
+                const float dsc = d * float(ac[t].sc[g]);
+                FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
+                    acc[rt][t][0] = fma(dsc, mp[rt].thread_elements()[0], acc[rt][t][0]);
+                    acc[rt][t][1] = fma(dsc, mp[rt].thread_elements()[1], acc[rt][t][1]);
+                }
+            }
+        }
+    }
+
+    mul_mv_mma_store<NT, RT>(acc, args, src2, dst, shmem, tile, tiisg, sgitg);
+}
+
+template [[host_name("kernel_mul_mv_mma_q6_K_f32_nt1_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_q6_K_f32<1, 2>;
+template [[host_name("kernel_mul_mv_mma_q6_K_f32_nt2_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_q6_K_f32<2, 2>;
+template [[host_name("kernel_mul_mv_mma_q6_K_f32_nt4_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_q6_K_f32<4, 2>;
 
 #undef MUL_MV_MMA_GEN

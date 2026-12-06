@@ -13,7 +13,7 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::Line,
-    widgets::{Block, Borders, Paragraph},
+    widgets::{Block, BorderType, Borders, Paragraph},
 };
 use std::{path::PathBuf, time::Duration};
 
@@ -65,6 +65,19 @@ fn selection_reference(model: &DiscoveredModel) -> PathBuf {
     }
 }
 
+fn format_bytes(bytes: u64) -> String {
+    if bytes == 0 {
+        return String::new();
+    }
+    if bytes >= 1024 * 1024 * 1024 {
+        format!(" · {:.1} GiB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    } else if bytes >= 1024 * 1024 {
+        format!(" · {:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!(" · {bytes} B")
+    }
+}
+
 fn model_label(model: &DiscoveredModel) -> String {
     let source = match model.source.to_ascii_lowercase().as_str() {
         "local" | "lma" => "lma",
@@ -72,7 +85,11 @@ fn model_label(model: &DiscoveredModel) -> String {
         "lmstudio" | "lm-studio" | "lm_studio" | "lm studio" => "LM Studio",
         _ => &model.source,
     };
-    one_line(&format!("[{source}] {}", model.name))
+    one_line(&format!(
+        "[{source}] {}{}",
+        model.name,
+        format_bytes(model.size_bytes)
+    ))
 }
 
 impl Setup {
@@ -280,6 +297,7 @@ pub fn run(config: LaunchConfig) -> Result<Option<LaunchConfig>, String> {
 fn draw_picker(frame: &mut Frame, area: Rect, setup: &Setup, selected: usize) {
     let block = Block::default()
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
         .title(" Installed models ");
     let inner = block.inner(area);
     let height = inner.height as usize;

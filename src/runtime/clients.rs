@@ -96,10 +96,10 @@ pub fn setup(config: &ServeConfig, address: SocketAddr) -> String {
     result.push_str("\nConnection preset only: merge manually; nothing is written, exported, installed, or executed.\n");
     match config.client.as_str() {
         "claude-code" => {
-            result
-                .push_str("Claude Code gateway environment values (JSON; not a settings file):\n");
-            json_block(
+            result.push_str("Claude Code gateway environment values (not a settings file):\n");
+            settings_block(
                 &mut result,
+                config.client_json,
                 &json!({
                     "ANTHROPIC_BASE_URL": root,
                     "ANTHROPIC_AUTH_TOKEN": key,
@@ -124,18 +124,29 @@ pub fn setup(config: &ServeConfig, address: SocketAddr) -> String {
                 "Codex user-level ~/.codex/config.toml (not project .codex/config.toml):\n```toml\nmodel = {}\nmodel_provider = \"lma\"\nmodel_context_window = {}\nmodel_supports_reasoning_summaries = false\nweb_search = \"disabled\"\n\n[features]\nenable_request_compression = false\n\n[model_providers.lma]\nname = \"lma\"\nbase_url = {}\nwire_api = \"responses\"\nenv_key = \"LMA_API_KEY\"\nrequires_openai_auth = false\nsupports_websockets = false\n\n[model_providers.lma.capabilities]\nremote_compaction = \"unsupported\"\nexternal_web_access = false\n```\n",
                 quoted(&model), config.context, quoted(&base)
             ));
-            result.push_str("Set LMA_API_KEY locally in the separately launched Codex environment (JSON values):\n");
-            json_block(&mut result, &json!({"LMA_API_KEY": key}));
+            result.push_str(
+                "Set LMA_API_KEY locally in the separately launched Codex environment:\n",
+            );
+            settings_block(
+                &mut result,
+                config.client_json,
+                &json!({"LMA_API_KEY": key}),
+            );
             result.push_str("Use HTTP Responses/SSE, not WebSockets or compressed request bodies. Keep both transport switches off unless the server explicitly supports them. Project-local provider settings are ignored by current Codex. No hosted web search or remote compaction is supplied by lma.\n");
         }
         "zed" => {
             result.push_str("Zed user settings.json: merge language_models.openai_compatible (NOT ACP/external agents):\n");
-            json_block(
+            settings_block(
                 &mut result,
+                config.client_json,
                 &zed_profile(config, &base, &model, output_tokens),
             );
-            result.push_str("Open agent: open settings, set the lma provider key in the system keychain, and select its model. Alternatively set LMA_API_KEY in the local Zed process environment (JSON values):\n");
-            json_block(&mut result, &json!({"LMA_API_KEY": key}));
+            result.push_str("Open agent: open settings, set the lma provider key in the system keychain, and select its model. Alternatively set LMA_API_KEY in the local Zed process environment:\n");
+            settings_block(
+                &mut result,
+                config.client_json,
+                &json!({"LMA_API_KEY": key}),
+            );
             result.push_str("Do not put keys in settings.json. This config powers Zed-owned AI features; it does not configure ACP, external agents, terminal threads, or edit prediction. Tools are enabled for capable local models; turn capabilities.tools off for chat-only models.\n");
         }
         "vscode" => {
@@ -148,8 +159,9 @@ pub fn setup(config: &ServeConfig, address: SocketAddr) -> String {
         "opencode" => {
             result
                 .push_str("OpenCode opencode.json: merge this custom Chat Completions provider:\n");
-            json_block(
+            settings_block(
                 &mut result,
+                config.client_json,
                 &opencode_profile(config, &base, &model, key, output_tokens),
             );
             if config.api_key.is_some() {
@@ -166,18 +178,32 @@ pub fn setup(config: &ServeConfig, address: SocketAddr) -> String {
 // JSON quoting also handles YAML double-quoted scalars and TOML basic strings.
 // TOML additionally forbids a literal DEL, which JSON would otherwise leave intact.
 fn quoted(value: &str) -> String {
-    serde_json::to_string(value)
-        .expect("string serialization")
-        .replace('\u{7f}', "\\u007f")
+    escaped_json(serde_json::to_string(value).expect("string serialization"))
 }
 
-fn json_block(output: &mut String, value: &Value) {
+fn escaped_json(text: String) -> String {
+    let mut output = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(c, '\u{7f}'..='\u{9f}' | '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        {
+            output.push_str(&format!("\\u{:04x}", c as u32));
+        } else {
+            output.push(c);
+        }
+    }
+    output
+}
+
+fn settings_block(output: &mut String, json: bool, value: &Value) {
+    if !json {
+        output.push_str(&super::human_fields(value));
+        output.push_str("Settings summary only; use -j (NSS: --json) for a JSON snippet, or see docs/clients.md.\n");
+        return;
+    }
     output.push_str("```json\n");
-    output.push_str(
-        &serde_json::to_string_pretty(value)
-            .expect("JSON value serialization")
-            .replace('\u{7f}', "\\u007f"),
-    );
+    output.push_str(&escaped_json(
+        serde_json::to_string_pretty(value).expect("JSON value serialization"),
+    ));
     output.push_str("\n```\n");
 }
 
@@ -308,6 +334,7 @@ mod tests {
             for authenticated in [false, true] {
                 let mut config = ServeConfig {
                     client: client.into(),
+                    client_json: true,
                     api: default_api_for_client(client).into(),
                     model_id: Some(model.into()),
                     api_key: authenticated.then(|| "very-secret-value".into()),
@@ -382,6 +409,7 @@ mod tests {
     fn zed_uses_current_openai_compatible_provider_not_acp() {
         let config = ServeConfig {
             client: "zed".into(),
+            client_json: true,
             model_id: Some("fixture.gguf".into()),
             context: 8192,
             ..ServeConfig::default()
@@ -404,6 +432,7 @@ mod tests {
     fn opencode_uses_chat_sdk_env_auth_and_local_small_model() {
         let config = ServeConfig {
             client: "opencode".into(),
+            client_json: true,
             model_id: Some("org/model\"".into()),
             api_key: Some("secret".into()),
             ..ServeConfig::default()
@@ -449,6 +478,7 @@ mod tests {
     fn claude_gateway_pins_family_aliases_without_leaking_credentials() {
         let config = ServeConfig {
             client: "claude-code".into(),
+            client_json: true,
             model_id: Some("local.gguf".into()),
             ..ServeConfig::default()
         };

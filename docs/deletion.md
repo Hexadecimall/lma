@@ -131,9 +131,12 @@ with the model unloaded.
 
 ## Result and limitations
 
-Success prints pretty JSON with `status`, `model`, `source`, `aliasDeleted`,
+Success prints a human-readable result by default. Add `-j` (NSS `--json`,
+`-j`, or legacy `-jn`) for JSON with `status`, `model`, `source`, `aliasDeleted`,
 `deletedFiles`, `deletedBytes`, `retainedFiles`, `blobGcComplete`, and `warnings`,
-plus `deletedAliases` and `registryCleanupComplete`.
+plus `deletedAliases` and `registryCleanupComplete`. Dry runs likewise require
+an explicit JSON flag for machine-readable output; HTTP deletion responses are
+unchanged.
 
 - `aliasDeleted` means the **selected target was an alias and was removed**. It
   stays `false` for physical LM Studio/local/Ollama deletion even when that

@@ -211,9 +211,9 @@ impl App {
         let result: Result<String, String> = match name {
             "/help" if arg.is_empty() => { self.panel = Some(Panel::Help); self.scroll = usize::MAX; Ok("Help · Esc closes".into()) }
             "/logs" if arg.is_empty() => { self.panel = Some(Panel::Logs); self.scroll = 0; Ok("Native logs · bounded tail, including backend diagnostics · Esc closes".into()) }
-            "/new" if arg.is_empty() => { self.history.clear(); self.markdown_cache.clear(); self.images.clear(); self.partial.clear(); self.partial_status = None; self.scroll = 0; self.usage.clear(); Ok("New conversation. System prompt and sampling retained.".into()) }
+            "/new" | "/clear" if arg.is_empty() => { self.history.clear(); self.markdown_cache.clear(); self.images.clear(); self.partial.clear(); self.partial_status = None; self.scroll = 0; self.usage.clear(); Ok("New conversation. System prompt and sampling retained.".into()) }
             "/models" if arg.is_empty() => { action = Action::Models; Ok(String::new()) }
-            "/quit" if arg.is_empty() => { action = Action::Quit; Ok(String::new()) }
+            "/quit" | "/exit" if arg.is_empty() => { action = Action::Quit; Ok(String::new()) }
             "/system" => { self.system = sanitize(arg); Ok(if self.system.is_empty() { "System prompt cleared" } else { "Custom system prompt set (chat mode only)" }.into()) }
             "/tokens" if arg.is_empty() => Ok(format!("Reply limit: {}. Use /tokens N or /tokens off (remaining context).", self.token_limit_label())),
             "/tokens" => crate::config::chat_token_limit(arg)
@@ -223,7 +223,7 @@ impl App {
                     self.config.chat_tokens = Some(n);
                     Ok(format!("Reply limit: {}. Model stays loaded; Esc cancels generation.", self.token_limit_label()))
                 }),
-            "/temperature" => arg.parse::<f32>().ok().filter(|n| n.is_finite() && (0.0..=2.0).contains(n))
+            "/temperature" | "/temp" => arg.parse::<f32>().ok().filter(|n| n.is_finite() && (0.0..=2.0).contains(n))
                 .map(|n| { self.temperature = n; format!("Temperature: {n}") }).ok_or_else(|| "Use /temperature N with a finite number from 0 to 2".into()),
             "/markdown" if arg.is_empty() => { self.markdown_enabled = true; self.scroll = 0; Ok("Markdown display enabled; code and links are display-only".into()) }
             "/plain" if arg.is_empty() => { self.markdown_enabled = false; self.scroll = 0; Ok("Literal text display enabled; model output is unchanged".into()) }
@@ -335,11 +335,18 @@ impl App {
             text: reply,
             images: vec![],
         });
+        let elapsed_secs = self.busy.map(|started| started.elapsed().as_secs_f64());
         self.usage = match (
             usage["prompt_tokens"].as_u64(),
             usage["completion_tokens"].as_u64(),
         ) {
-            (Some(input), Some(output)) => format!("{input} in / {output} out tokens"),
+            (Some(input), Some(output)) => match elapsed_secs {
+                Some(secs) if secs >= 0.01 && output > 0 => format!(
+                    "{input} in / {output} out tokens · {secs:.1}s · {:.1} tok/s",
+                    output as f64 / secs
+                ),
+                _ => format!("{input} in / {output} out tokens"),
+            },
             _ => "Completed · token usage unavailable".into(),
         };
         self.notice = match usage["finish_reason"].as_str() {

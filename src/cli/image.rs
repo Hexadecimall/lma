@@ -127,6 +127,7 @@ pub(super) fn parse(mut args: Args) -> Result<Action, String> {
     Ok(Action::Run(Box::new(Plan {
         job: Job::Image(config),
         dry_run,
+        json: false,
     })))
 }
 

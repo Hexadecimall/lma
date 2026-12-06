@@ -66,6 +66,23 @@ if (TARGET llama)
                              --fusion ${fusion} --case prefill-all ${extra_args})
                     set_tests_properties(${test_name} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120 RUN_SERIAL TRUE)
                 endforeach()
+                # Stronger weights, learned normalization, and unpinned intermediate
+                # layers exercise allocator reuse across multi-token admissions.
+                foreach(capacity IN ITEMS tile2 tile3 full fused-tile2)
+                    set(extra_args --slots 16)
+                    if (capacity STREQUAL "tile3")
+                        set(extra_args --slots 24)
+                    elseif (capacity STREQUAL "full")
+                        set(extra_args --slots 32)
+                    elseif (capacity STREQUAL "fused-tile2")
+                        list(APPEND extra_args --projections fused)
+                    endif()
+                    set(test_name "expert-cache-gpu-graph-stress-${capacity}-${fusion}")
+                    add_test(NAME ${test_name} COMMAND test-expert-cache-gpu-graph
+                             --fusion ${fusion} --case prefill-all --tokens 8
+                             --experts 32 --top-k 8 --stress on ${extra_args})
+                    set_tests_properties(${test_name} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120 RUN_SERIAL TRUE)
+                endforeach()
                 foreach(case IN ITEMS prefill-fallback prefill-empty)
                     set(test_name "expert-cache-gpu-graph-fused-${case}-${fusion}")
                     add_test(NAME ${test_name} COMMAND test-expert-cache-gpu-graph

@@ -13,7 +13,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   mode: "chat",
   system: "",
   coding: false,
-  max_tokens: 128,
+  max_tokens: 2048,
   temperature: 0.8,
   top_p: 0.95,
   seed: "",
@@ -120,6 +120,7 @@ export function buildRequest(
   attachments,
   settings,
   model = "",
+  { stream = false } = {},
 ) {
   const s = validateSettings(settings);
   if (typeof draft !== "string" || (!draft.trim() && attachments.length === 0))
@@ -128,8 +129,9 @@ export function buildRequest(
     max_tokens: s.max_tokens,
     temperature: s.temperature,
     top_p: s.top_p,
-    stream: false,
+    stream: Boolean(stream),
   };
+  if (stream) body.stream_options = { include_usage: true };
   if (model) body.model = model;
   if (s.seed !== "") body.seed = s.seed;
   if (s.mode === "raw") {
@@ -213,7 +215,127 @@ export function apiFailure(status, detail = "") {
   };
 }
 
-// Both transports return parsed JSON, not a synthetic token stream.
+function combineReasoning(reasoning, content, streaming = false) {
+  if (!reasoning) return content;
+  if (content.startsWith("<think>")) return content;
+  if (!content && streaming) return `<think>\n${reasoning}`;
+  return `<think>\n${reasoning}\n</think>${content ? `\n\n${content}` : ""}`;
+}
+
+async function readEventStream(response, onDelta) {
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+  let content = "";
+  let reasoning = "";
+  let usage = null;
+  let finish = null;
+  let model = "";
+  let streamTokens = 0;
+
+  const handleLine = (rawLine) => {
+    const line = rawLine.replace(/\r$/, "");
+    if (!line || line.startsWith(":") || !line.startsWith("data:")) return false;
+    const payload = line.slice(5).trim();
+    if (!payload) return false;
+    if (payload === "[DONE]") return true;
+    let event;
+    try {
+      event = JSON.parse(payload);
+    } catch {
+      return false;
+    }
+    if (event?.error) {
+      const detail =
+        typeof event.error?.message === "string"
+          ? event.error.message
+          : typeof event.error === "string"
+            ? event.error
+            : "Stream interrupted by server.";
+      throw apiFailure(response.status, detail);
+    }
+    if (typeof event?.model === "string" && event.model) model = event.model;
+    if (event?.usage && typeof event.usage === "object") usage = event.usage;
+    const choice = event?.choices?.[0];
+    if (choice) {
+      if (choice.finish_reason) finish = choice.finish_reason;
+      const piece =
+        typeof choice.delta?.content === "string"
+          ? choice.delta.content
+          : typeof choice.text === "string"
+            ? choice.text
+            : "";
+      const thinkPiece =
+        typeof choice.delta?.reasoning_content === "string"
+          ? choice.delta.reasoning_content
+          : "";
+      if (thinkPiece) {
+        reasoning += thinkPiece;
+        streamTokens++;
+      }
+      if (piece) {
+        content += piece;
+        streamTokens++;
+      }
+      if (piece || thinkPiece || usage) {
+        onDelta({
+          content: combineReasoning(reasoning, content, true),
+          streamTokens,
+          usage,
+          finish,
+          model,
+        });
+      }
+    }
+    return false;
+  };
+
+  try {
+    let done = false;
+    while (!done) {
+      const next = await reader.read();
+      if (next.done) break;
+      buffer += decoder.decode(next.value, { stream: true });
+      let newline;
+      while ((newline = buffer.indexOf("\n")) !== -1) {
+        const line = buffer.slice(0, newline);
+        buffer = buffer.slice(newline + 1);
+        if (handleLine(line)) {
+          done = true;
+          break;
+        }
+      }
+    }
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      for (const line of buffer.split("\n")) {
+        if (handleLine(line)) break;
+      }
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      /* Reader may already be closed or locked by abort. */
+    }
+  }
+
+  const combined = combineReasoning(reasoning, content, false);
+  return {
+    model,
+    usage,
+    choices: [
+      {
+        message: { content: combined },
+        text: combined,
+        finish_reason: finish,
+      },
+    ],
+  };
+}
+
+// Browser transport supports real SSE streaming with transparent JSON fallback;
+// desktop IPC returns parsed JSON responses.
 export function createTransport(host = window) {
   const desktop = typeof host.__TAURI__?.core?.invoke === "function";
   const invoke = (command, args) => host.__TAURI__.core.invoke(command, args);
@@ -244,10 +366,14 @@ export function createTransport(host = window) {
     invoke,
     async request(
       path,
-      { method = "GET", body = null, key = "", signal } = {},
+      { method = "GET", body = null, key = "", signal, onDelta } = {},
     ) {
       if (!desktop) {
-        const headers = { Accept: "application/json" };
+        const headers = {
+          Accept: onDelta
+            ? "text/event-stream, application/json"
+            : "application/json",
+        };
         if (key) headers.Authorization = `Bearer ${key}`;
         if (body !== null) headers["Content-Type"] = "application/json";
         const response = await fetch(path, {
@@ -258,6 +384,17 @@ export function createTransport(host = window) {
           redirect: "error",
           ...(body !== null ? { body: JSON.stringify(body) } : {}),
         });
+        const contentType = (
+          response.headers?.get?.("content-type") || ""
+        ).toLowerCase();
+        if (
+          response.ok &&
+          onDelta &&
+          contentType.includes("text/event-stream") &&
+          typeof response.body?.getReader === "function"
+        ) {
+          return readEventStream(response, onDelta);
+        }
         const text = await response.text();
         let data;
         try {
@@ -356,6 +493,8 @@ const ICONS = {
   attach: "m8 12 7-7a3 3 0 0 1 4 4l-9 9a5 5 0 0 1-7-7l9-9 M6 14l9-9",
   send: "M12 20V4m-6 6 6-6 6 6",
   stop: "M6 6h12v12H6z",
+  sun: "M12 4V2m0 20v-2m8-8h2M2 12h2m13.66-5.66 1.41-1.41M4.93 19.07l1.41-1.41m0-11.32L4.93 4.93m14.14 14.14-1.41-1.41M16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0Z",
+  moon: "M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79Z",
 };
 function decorateIcon(node, name, label = node.textContent) {
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -405,20 +544,34 @@ function inline(parent, text, depth = 0) {
     return;
   }
   const pattern =
-    /(`)([^`\n]+)`|\*\*([^*\n]+)\*\*|\[([^\]\[\n]+)\]\(([^\s)]+)\)/g;
+    /(`)([^`\n]+)`|\*\*\*([^*\n]+)\*\*\*|\*\*([^*\n]+)\*\*|~~([^~\n]+)~~|\*([^\s*\n](?:[^*\n]*[^\s*\n])?)\*|\[([^\]\[\n]+)\]\(([^\s)]+)\)/g;
   let last = 0;
   for (const match of text.matchAll(pattern)) {
     parent.append(document.createTextNode(text.slice(last, match.index)));
     if (match[1]) parent.append(element("code", "", match[2]));
     else if (match[3]) {
       const strong = element("strong");
-      inline(strong, match[3], depth + 1);
+      const em = element("em");
+      inline(em, match[3], depth + 1);
+      strong.append(em);
       parent.append(strong);
+    } else if (match[4]) {
+      const strong = element("strong");
+      inline(strong, match[4], depth + 1);
+      parent.append(strong);
+    } else if (match[5]) {
+      const del = element("del");
+      inline(del, match[5], depth + 1);
+      parent.append(del);
+    } else if (match[6]) {
+      const em = element("em");
+      inline(em, match[6], depth + 1);
+      parent.append(em);
     } else {
-      const href = safeLink(match[5]);
+      const href = safeLink(match[8]);
       // Remote Markdown images are never fetched, even when written as ![...](...).
       if (href && text[match.index - 1] !== "!") {
-        const link = element("a", "", match[4]);
+        const link = element("a", "", match[7]);
         link.href = href;
         link.target = "_blank";
         link.rel = "noopener noreferrer";
@@ -508,6 +661,47 @@ const EXTENSIONS = {
   diff: "diff",
   text: "txt",
 };
+const HIGHLIGHT_SKIP = new Set(["", "text", "txt", "plain", "plain text", "html", "xml", "markdown", "md", "diff"]);
+const CODE_KEYWORDS = new Set([
+  "async", "await", "break", "case", "catch", "class", "const", "continue",
+  "crate", "def", "default", "defer", "del", "do", "elif", "else", "enum",
+  "export", "extends", "extern", "false", "finally", "fn", "for", "from",
+  "func", "function", "go", "if", "impl", "import", "in", "interface", "is",
+  "lambda", "let", "loop", "match", "mod", "move", "mut", "new", "nil",
+  "None", "not", "null", "or", "package", "pass", "private", "pub", "public",
+  "raise", "ref", "return", "self", "Self", "select", "static", "struct",
+  "super", "switch", "this", "throw", "trait", "true", "True", "False", "try",
+  "type", "typeof", "undefined", "unsafe", "use", "var", "void", "where",
+  "while", "with", "yield", "SELECT", "FROM", "WHERE", "JOIN", "INSERT",
+  "UPDATE", "DELETE", "CREATE", "TABLE", "GROUP", "ORDER", "BY", "LIMIT",
+]);
+function highlightCode(parent, code, language) {
+  const lang = (language || "").toLowerCase();
+  if (HIGHLIGHT_SKIP.has(lang) || code.length > 40000) {
+    parent.append(document.createTextNode(code));
+    return;
+  }
+  const tokenPattern =
+    /(\/\/[^\n]*|\/\*[\s\S]*?\*\/|#[^\n]*)|("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`)|\b(0x[0-9a-fA-F_]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\b|\b([A-Za-z_][A-Za-z0-9_]*)\b/g;
+  let last = 0;
+  for (const match of code.matchAll(tokenPattern)) {
+    if (match.index > last)
+      parent.append(document.createTextNode(code.slice(last, match.index)));
+    if (match[1]) parent.append(element("span", "tok-com", match[1]));
+    else if (match[2]) parent.append(element("span", "tok-str", match[2]));
+    else if (match[3]) parent.append(element("span", "tok-num", match[3]));
+    else if (match[4]) {
+      if (CODE_KEYWORDS.has(match[4]))
+        parent.append(element("span", "tok-kw", match[4]));
+      else if (/^[A-Z][A-Za-z0-9_]*$/.test(match[4]))
+        parent.append(element("span", "tok-type", match[4]));
+      else parent.append(document.createTextNode(match[4]));
+    }
+    last = match.index + match[0].length;
+  }
+  if (last < code.length)
+    parent.append(document.createTextNode(code.slice(last)));
+}
 function codeBlock(code, language) {
   const block = element("div", "code-block");
   const toolbar = element("div", "code-toolbar");
@@ -526,7 +720,9 @@ function codeBlock(code, language) {
   const pre = element("pre");
   pre.tabIndex = 0;
   pre.setAttribute("aria-label", `${language || "Plain text"} code`);
-  pre.append(element("code", "", code));
+  const codeNode = element("code");
+  highlightCode(codeNode, code, language);
+  pre.append(codeNode);
   block.append(toolbar, pre);
   return block;
 }
@@ -540,7 +736,7 @@ const tableCells = (line) =>
 const tableDivider = (line) =>
   line.includes("|") &&
   tableCells(line).every((cell) => /^:?-{3,}:?$/.test(cell));
-export function renderMarkdown(text) {
+export function renderMarkdown(text, { depth = 0 } = {}) {
   const fragment = document.createDocumentFragment();
   // Keep pathological output readable without doing excessive tokenization/DOM work.
   if (text.length > 250000 || text.split("\n").length > 6000) {
@@ -549,8 +745,11 @@ export function renderMarkdown(text) {
   }
   const lines = text.replace(/\r\n?/g, "\n").split("\n");
   let i = 0;
+  const isRule = (line) => /^\s*(?:---+|\*\*\*+|___+)\s*$/.test(line);
   const blockStart = (index) =>
     /^\s*(`{3,}|~{3,})/.test(lines[index]) ||
+    (depth === 0 && /^\s*<think>/.test(lines[index])) ||
+    isRule(lines[index]) ||
     /^(#{1,6})\s|^\s*([-+*]|\d+\.)\s+|^>\s?/.test(lines[index]) ||
     (index + 1 < lines.length &&
       lines[index].includes("|") &&
@@ -576,6 +775,57 @@ export function renderMarkdown(text) {
         code.push(lines[i++]);
       }
       fragment.append(codeBlock(code.join("\n"), language));
+      continue;
+    }
+    if (depth === 0 && /^\s*<think>/.test(lines[i])) {
+      const firstLine = lines[i].replace(/^\s*<think>/, "");
+      const thoughtLines = [];
+      let closed = false;
+      const sameLineClose = firstLine.indexOf("</think>");
+      if (sameLineClose !== -1) {
+        thoughtLines.push(firstLine.slice(0, sameLineClose));
+        const remainder = firstLine.slice(sameLineClose + 8);
+        closed = true;
+        if (remainder.trim()) lines[i] = remainder;
+        else i++;
+      } else {
+        if (firstLine) thoughtLines.push(firstLine);
+        i++;
+        while (i < lines.length) {
+          const closeIdx = lines[i].indexOf("</think>");
+          if (closeIdx !== -1) {
+            const before = lines[i].slice(0, closeIdx);
+            const after = lines[i].slice(closeIdx + 8);
+            if (before) thoughtLines.push(before);
+            closed = true;
+            if (after.trim()) lines[i] = after;
+            else i++;
+            break;
+          }
+          thoughtLines.push(lines[i++]);
+        }
+      }
+      const details = element("details", "think-block");
+      details.open = !closed;
+      details.append(
+        element(
+          "summary",
+          "think-summary",
+          closed ? "Thought process" : "Thinking…",
+        ),
+      );
+      const inner = thoughtLines.join("\n").trim();
+      if (inner) {
+        const content = element("div", "think-content");
+        content.append(renderMarkdown(inner, { depth: depth + 1 }));
+        details.append(content);
+      }
+      fragment.append(details);
+      continue;
+    }
+    if (isRule(lines[i])) {
+      fragment.append(element("hr"));
+      i++;
       continue;
     }
     if (
@@ -687,6 +937,8 @@ function startUI() {
     current: "",
     apiKey: "",
     model: "",
+    webModels: [],
+    lightTheme: false,
     ready: false,
     checking: false,
     active: null,
@@ -744,6 +996,24 @@ function startUI() {
     $("settings-connection").textContent = detail || text;
   }
 
+  function syncWebModelSelect() {
+    const select = $("web-model-select");
+    if (transport.desktop || state.webModels.length <= 1) {
+      select.hidden = true;
+      if (!transport.desktop) $("model-status").classList.remove("sr-only");
+      return;
+    }
+    select.replaceChildren();
+    for (const id of state.webModels) {
+      const option = element("option", "", id);
+      option.value = id;
+      select.append(option);
+    }
+    select.value = state.model;
+    select.hidden = false;
+    $("model-status").classList.add("sr-only");
+  }
+
   async function checkConnection() {
     if (locked() || state.checking) return;
     state.checking = true;
@@ -763,15 +1033,20 @@ function startUI() {
         key: state.apiKey,
         signal: controller.signal,
       });
-      const model = data?.data?.find(
-        (item) => typeof item?.id === "string" && item.id.length > 0,
-      );
-      if (!model) throw new Error("The server did not advertise a model.");
-      state.model = model.id;
+      const models = (data?.data || [])
+        .map((item) => (typeof item?.id === "string" ? item.id : ""))
+        .filter((id) => id.length > 0);
+      if (!models.length)
+        throw new Error("The server did not advertise a model.");
+      state.webModels = models;
+      if (!models.includes(state.model)) state.model = models[0];
       state.ready = true;
       connection(state.model, "ready");
+      syncWebModelSelect();
     } catch (error) {
       state.model = "";
+      state.webModels = [];
+      syncWebModelSelect();
       connection(
         "Not connected",
         "error",
@@ -1229,7 +1504,7 @@ function startUI() {
     $("open-settings").disabled = Boolean(
       state.active || state.preparing || state.modelBusy,
     );
-    for (const id of ["refresh-model", "connect"])
+    for (const id of ["refresh-model", "connect", "web-model-select"])
       $(id).disabled = busy || state.checking;
     $("api-key").disabled = state.checking || busy;
     $("retry-send").disabled =
@@ -1264,7 +1539,9 @@ function startUI() {
         : "New conversation";
     $("starters").hidden = transport.desktop && !state.ready;
     $("composer-settings").textContent =
-      c.settings.mode === "raw" ? "Raw completion ⌄" : "Chat ⌄";
+      c.settings.mode === "raw"
+        ? `Raw · ${c.settings.max_tokens} ⌄`
+        : `Chat · ${c.settings.max_tokens} ⌄`;
     document
       .querySelectorAll(
         ".conversation-select, .delete-chat, .branch-button, .attachment-remove, .starter",
@@ -1421,6 +1698,21 @@ function startUI() {
         );
       if (message.role === "assistant") {
         const stats = [`${(message.elapsed / 1000).toFixed(1)}s`];
+        if (Number.isFinite(message.ttft) && message.ttft >= 0) {
+          stats.push(
+            `TTFT ${message.ttft < 1000 ? `${Math.round(message.ttft)}ms` : `${(message.ttft / 1000).toFixed(2)}s`}`,
+          );
+        }
+        const outTokens = message.usage?.completion_tokens;
+        if (Number.isFinite(outTokens) && outTokens > 0 && message.elapsed > 0) {
+          const decodeMs =
+            Number.isFinite(message.ttft) && message.elapsed - message.ttft > 20
+              ? message.elapsed - message.ttft
+              : message.elapsed;
+          const tps = outTokens / (decodeMs / 1000);
+          if (Number.isFinite(tps) && tps > 0 && tps < 100000)
+            stats.push(`${tps.toFixed(1)} tok/s`);
+        }
         if (Number.isFinite(message.usage?.prompt_tokens))
           stats.push(`${message.usage.prompt_tokens} input tokens`);
         if (Number.isFinite(message.usage?.completion_tokens))
@@ -1428,6 +1720,7 @@ function startUI() {
         if (Number.isFinite(message.usage?.total_tokens))
           stats.push(`${message.usage.total_tokens} total`);
         if (message.finish === "length") stats.push("Output limit reached");
+        else if (message.finish === "stopped") stats.push("Stopped");
         const label = element("span", "message-stats", stats.join(" · "));
         label.title = message.model || "Served model";
         footer.append(label);
@@ -1469,10 +1762,14 @@ function startUI() {
     $("chat-scroll").scrollTop = $("chat-scroll").scrollHeight;
     updateJump();
   }
-  function updateJump() {
+  function isNearBottom() {
     const scroller = $("chat-scroll");
-    $("jump-bottom").hidden =
-      scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 120;
+    return (
+      scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 120
+    );
+  }
+  function updateJump() {
+    $("jump-bottom").hidden = isNearBottom();
   }
   function showError(c, error) {
     c.error = error.detail
@@ -1485,6 +1782,38 @@ function startUI() {
         };
     updateControls();
   }
+  function buildStreamingNode(mode) {
+    const node = element("article", "message assistant streaming");
+    node.setAttribute("aria-label", "Model response");
+    const heading = element("div", "message-heading");
+    heading.append(element("span", "avatar", "λ"), element("span", "", "lma"));
+    if (mode === "raw")
+      heading.append(element("span", "message-mode", "raw completion"));
+    heading.append(element("span", "message-mode streaming-badge", "streaming"));
+    const body = element("div", "message-body");
+    node.append(heading, body);
+    return { node, body };
+  }
+  function renderStreamPreview(active) {
+    active.rafPending = false;
+    if (state.active !== active || state.current !== active.conversation)
+      return;
+    const messages = $("messages");
+    const follow = isNearBottom();
+    if (!active.streamNode) {
+      const pendingNote = messages.querySelector(".pending-note");
+      if (pendingNote) pendingNote.remove();
+      const built = buildStreamingNode(active.user.mode);
+      active.streamNode = built.node;
+      active.streamBody = built.body;
+      messages.append(built.node);
+    }
+    const fragment = renderMarkdown(active.streamedContent);
+    fragment.append(element("span", "stream-cursor", ""));
+    active.streamBody.replaceChildren(fragment);
+    if (follow) scrollBottom();
+    else updateJump();
+  }
   async function send() {
     if (locked() || state.checking) return;
     if (transport.desktop && !state.ready) {
@@ -1493,6 +1822,7 @@ function startUI() {
     }
     syncDraft();
     const c = current();
+    const wantStream = !transport.desktop;
     let request;
     try {
       request = buildRequest(
@@ -1501,6 +1831,7 @@ function startUI() {
         c.attachments,
         c.settings,
         state.model,
+        { stream: wantStream },
       );
     } catch (error) {
       showError(c, error);
@@ -1517,23 +1848,56 @@ function startUI() {
       conversation: c.id,
       controller: new AbortController(),
       started: performance.now(),
+      firstTokenAt: null,
+      streamedContent: "",
+      streamTokens: 0,
+      streamUsage: null,
+      streamModel: "",
+      streamNode: null,
+      streamBody: null,
+      rafPending: false,
       user,
     };
     state.active = active;
     c.error = null;
     $("elapsed").textContent = "0.0s";
     const timer = setInterval(() => {
-      $("elapsed").textContent =
-        `${((performance.now() - active.started) / 1000).toFixed(1)}s`;
+      const secs = (performance.now() - active.started) / 1000;
+      if (active.firstTokenAt !== null && active.streamTokens > 0) {
+        const decodeSecs = Math.max(
+          0.05,
+          (performance.now() - active.firstTokenAt) / 1000,
+        );
+        const rate = active.streamTokens / decodeSecs;
+        $("elapsed").textContent = `${secs.toFixed(1)}s · ${rate.toFixed(0)} tok/s`;
+      } else {
+        $("elapsed").textContent = `${secs.toFixed(1)}s`;
+      }
     }, 100);
     renderMessages();
     updateControls();
+    const onDelta = wantStream
+      ? (chunk) => {
+          if (active.controller.signal.aborted) return;
+          if (chunk.content && active.firstTokenAt === null)
+            active.firstTokenAt = performance.now();
+          active.streamedContent = chunk.content;
+          active.streamTokens = chunk.streamTokens;
+          if (chunk.usage) active.streamUsage = chunk.usage;
+          if (chunk.model) active.streamModel = chunk.model;
+          if (!active.rafPending) {
+            active.rafPending = true;
+            requestAnimationFrame(() => renderStreamPreview(active));
+          }
+        }
+      : undefined;
     try {
       const data = await transport.request(request.endpoint, {
         method: "POST",
         body: JSON.parse(request.json),
         key: state.apiKey,
         signal: active.controller.signal,
+        onDelta,
       });
       if (active.controller.signal.aborted)
         throw new DOMException("Stopped", "AbortError");
@@ -1555,6 +1919,10 @@ function startUI() {
         content,
         mode: user.mode,
         elapsed: performance.now() - active.started,
+        ttft:
+          active.firstTokenAt !== null
+            ? active.firstTokenAt - active.started
+            : null,
         usage: data.usage,
         finish: choice.finish_reason,
         model: typeof data.model === "string" ? data.model : state.model,
@@ -1570,12 +1938,35 @@ function startUI() {
       connection(state.model || "Connected", "ready");
     } catch (error) {
       if (active.controller.signal.aborted || error.name === "AbortError") {
-        c.error = {
-          title: "Request stopped",
-          detail: transport.desktop
-            ? "Draft kept."
-            : "Draft kept. The server may still be finishing generation.",
-        };
+        if (active.streamedContent.length > 0) {
+          c.messages.push(user, {
+            role: "assistant",
+            content: active.streamedContent,
+            mode: user.mode,
+            elapsed: performance.now() - active.started,
+            ttft:
+              active.firstTokenAt !== null
+                ? active.firstTokenAt - active.started
+                : null,
+            usage: active.streamUsage,
+            finish: "stopped",
+            model: active.streamModel || state.model,
+          });
+          c.draft = "";
+          c.attachments = [];
+          c.branch = "";
+          if (c.messages.length === 2 && c.title === "New conversation")
+            c.title =
+              user.content.trim().replace(/\s+/g, " ").slice(0, 64) ||
+              "Image conversation";
+        } else {
+          c.error = {
+            title: "Request stopped",
+            detail: transport.desktop
+              ? "Draft kept."
+              : "Draft kept. The server may still be finishing generation.",
+          };
+        }
       } else if (error instanceof TypeError) {
         c.error = {
           title: "Connection interrupted",
@@ -1800,23 +2191,49 @@ function startUI() {
       $("open-sidebar").focus();
     });
   document.addEventListener("keydown", (event) => {
-    if (!$("sidebar").classList.contains("open")) return;
-    if (event.key === "Escape") {
-      closeSidebar();
-      $("open-sidebar").focus();
-    } else if (event.key === "Tab") {
-      const focusable = Array.from(
-        $("sidebar").querySelectorAll("a[href], button:not(:disabled)"),
-      );
-      const first = focusable[0],
-        last = focusable[focusable.length - 1];
-      if (event.shiftKey && document.activeElement === first) {
-        event.preventDefault();
-        last?.focus();
-      } else if (!event.shiftKey && document.activeElement === last) {
-        event.preventDefault();
-        first?.focus();
+    if ($("sidebar").classList.contains("open")) {
+      if (event.key === "Escape") {
+        closeSidebar();
+        $("open-sidebar").focus();
+      } else if (event.key === "Tab") {
+        const focusable = Array.from(
+          $("sidebar").querySelectorAll("a[href], button:not(:disabled)"),
+        );
+        const first = focusable[0],
+          last = focusable[focusable.length - 1];
+        if (event.shiftKey && document.activeElement === first) {
+          event.preventDefault();
+          last?.focus();
+        } else if (!event.shiftKey && document.activeElement === last) {
+          event.preventDefault();
+          first?.focus();
+        }
       }
+      return;
+    }
+    const dialogOpen = [
+      "model-dialog",
+      "settings-dialog",
+      "export-dialog",
+      "update-confirm-dialog",
+    ].some((id) => $(id).open);
+    if (dialogOpen) return;
+    if (
+      (event.metaKey || event.ctrlKey) &&
+      !event.altKey &&
+      String(event.key).toLowerCase() === "k"
+    ) {
+      if (!locked()) {
+        event.preventDefault();
+        syncDraft();
+        createConversation(current().settings);
+        render();
+        $("prompt").focus();
+      }
+    } else if (event.key === "Escape" && state.active) {
+      event.preventDefault();
+      state.active.controller.abort();
+      updateControls();
     }
   });
   window
@@ -1836,14 +2253,57 @@ function startUI() {
     updateControls();
   });
   $("prompt").addEventListener("keydown", (event) => {
-    if (
-      event.key === "Enter" &&
-      (event.ctrlKey || event.metaKey) &&
-      !event.isComposing
-    ) {
+    if (event.key !== "Enter" || event.isComposing) return;
+    if (event.shiftKey) return;
+    if (!event.altKey) {
       event.preventDefault();
       send();
     }
+  });
+  $("prompt").addEventListener("paste", (event) => {
+    const items = Array.from(event.clipboardData?.items || []);
+    const images = items
+      .filter((item) => item.kind === "file" && /^image\/(png|jpeg)$/.test(item.type))
+      .map((item) => item.getAsFile())
+      .filter(Boolean);
+    if (images.length) {
+      event.preventDefault();
+      attach(images);
+    }
+  });
+  $("composer").addEventListener("dragover", (event) => {
+    if (locked() || current().settings.mode === "raw") return;
+    event.preventDefault();
+    $("composer").classList.add("drag-over");
+  });
+  $("composer").addEventListener("dragleave", (event) => {
+    if (event.target === $("composer"))
+      $("composer").classList.remove("drag-over");
+  });
+  $("composer").addEventListener("drop", (event) => {
+    $("composer").classList.remove("drag-over");
+    if (locked() || current().settings.mode === "raw") return;
+    const files = Array.from(event.dataTransfer?.files || []);
+    if (files.length) {
+      event.preventDefault();
+      attach(files);
+    }
+  });
+  $("web-model-select").addEventListener("change", () => {
+    const chosen = $("web-model-select").value;
+    if (chosen && state.webModels.includes(chosen)) {
+      state.model = chosen;
+      connection(state.model, "ready");
+    }
+  });
+  $("theme-toggle").addEventListener("click", () => {
+    state.lightTheme = !state.lightTheme;
+    document.body.classList[state.lightTheme ? "add" : "remove"]("light-theme");
+    decorateIcon(
+      $("theme-toggle"),
+      state.lightTheme ? "moon" : "sun",
+      state.lightTheme ? "Switch to dark theme" : "Switch to light theme",
+    );
   });
   $("composer").addEventListener("submit", (event) => {
     event.preventDefault();
@@ -1968,13 +2428,12 @@ function startUI() {
       event.returnValue = "";
     }
   });
-  $("send-shortcut").textContent = /Mac|iPhone|iPad/.test(navigator.platform)
-    ? "⌘ Enter"
-    : "Ctrl Enter";
+  $("send-shortcut").textContent = "Enter";
   for (const [id, icon, label] of [
     ["close-sidebar", "close", "Close conversations"],
     ["open-sidebar", "menu", "Open conversations"],
     ["open-settings", "settings", "Settings"],
+    ["theme-toggle", "sun", "Switch to light theme"],
     ["refresh-model", "Regenerate", "Reconnect"],
     ["open-export", "Download", "Export conversation"],
     ["attach-button", "attach", "Attach images"],

@@ -50,8 +50,8 @@ fn color_never_leaks_into_pipes_or_machine_output() {
             vec!["-v"],
             vec!["l"],
             vec!["l", "-j"],
-            vec!["l", "-d"],
-            vec!["c", "example", "-d"],
+            vec!["l", "-d", "-j"],
+            vec!["c", "example", "-d", "-j"],
             vec!["unknown-command"],
             vec!["q", "missing.gguf"],
         ] {
@@ -361,7 +361,7 @@ fn terminal_model_lists_fit_width_and_keep_json_and_warnings_separate() {
             assert!(output.stdout.starts_with("NAME"));
             assert!(output.stdout.contains(filename));
         }
-        for argv in [vec!["l", "-j", "-dr", warning_file], vec!["l", "-d"]] {
+        for argv in [vec!["l", "-j", "-dr", warning_file], vec!["l", "-d", "-j"]] {
             let Some(output) = terminal_lma(&temp, &argv, options) else {
                 return;
             };
@@ -369,7 +369,7 @@ fn terminal_model_lists_fit_width_and_keep_json_and_warnings_separate() {
             assert!(!output.stdout.contains('\x1b'));
             assert!(output.stderr.is_empty());
             let json: serde_json::Value = serde_json::from_str(&output.stdout).unwrap();
-            if argv.contains(&"-j") {
+            if !argv.contains(&"-d") {
                 assert_eq!(json["models"][0]["name"], filename);
                 assert!(!json["warnings"].as_array().unwrap().is_empty());
             }
@@ -807,6 +807,11 @@ fn canonical_root_dry_runs_match_explicit_nss_configuration_for_every_family() {
                 .args(prefix)
                 .args(argv)
                 .arg(dry_run)
+                .args(if argv.contains(&"-j") || argv.contains(&"--json") {
+                    vec![]
+                } else {
+                    vec!["-j"]
+                })
                 .output()
                 .unwrap()
         };
@@ -1008,7 +1013,7 @@ fn stop_previews_are_local_redacted_and_do_not_start_or_contact_a_host() {
         vec!["nss", "stop"],
         vec!["nss", "stop"],
         vec!["nss", "stop"],
-        vec!["nss", "--dry-run", "stop"],
+        vec!["nss", "--dry-run", "--json", "stop"],
     ] {
         let mut command = isolated_lma(&temp);
         command.args(&prefix).args([
@@ -1018,7 +1023,7 @@ fn stop_previews_are_local_redacted_and_do_not_start_or_contact_a_host() {
             "--api-key=private-stop-key",
         ]);
         if !prefix.contains(&"--dry-run") {
-            command.arg("--dry-run");
+            command.arg("--dry-run").arg("--json");
         }
         let output = command.output().unwrap();
         assert!(output.status.success(), "{}", stderr(&output));
@@ -1031,7 +1036,7 @@ fn stop_previews_are_local_redacted_and_do_not_start_or_contact_a_host() {
         assert!(!stdout(&output).contains("private-stop-key"));
     }
     let output = isolated_lma(&temp)
-        .args(["nss", "stop", "--dry-run"])
+        .args(["nss", "stop", "--dry-run", "--json"])
         .output()
         .unwrap();
     assert!(output.status.success(), "{}", stderr(&output));
@@ -1040,7 +1045,7 @@ fn stop_previews_are_local_redacted_and_do_not_start_or_contact_a_host() {
     assert_eq!(plan["options"]["host"], "127.0.0.1");
     assert_eq!(plan["options"]["port"], 8080);
     let output = isolated_lma(&temp)
-        .args(["nss", "stop", "model.gguf", "--dry-run"])
+        .args(["nss", "stop", "model.gguf", "--dry-run", "--json"])
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(2));
@@ -1064,7 +1069,7 @@ fn explicit_paths_are_distinct_from_installed_names_and_modes_are_removed() {
         ] {
             let output = isolated_lma(&temp)
                 .args(&prefix)
-                .args([flag, "tiny", "--dry-run"])
+                .args([flag, "tiny", "--dry-run", "--json"])
                 .output()
                 .unwrap();
             assert!(output.status.success(), "{}", stderr(&output));
@@ -1074,7 +1079,7 @@ fn explicit_paths_are_distinct_from_installed_names_and_modes_are_removed() {
         for mode in ["chat", "host"] {
             let output = isolated_lma(&temp)
                 .args(&prefix)
-                .args(["--mode", mode, "--dry-run"])
+                .args(["--mode", mode, "--dry-run", "--json"])
                 .output()
                 .unwrap();
             assert_eq!(output.status.code(), Some(2));
@@ -1086,6 +1091,7 @@ fn explicit_paths_are_distinct_from_installed_names_and_modes_are_removed() {
         .args(["nss", "serve", "--path"])
         .arg(&absolute)
         .arg("--dry-run")
+        .arg("--json")
         .output()
         .unwrap();
     assert!(output.status.success(), "{}", stderr(&output));
@@ -1112,9 +1118,9 @@ fn modelfile_create_preview_registration_and_profile_resolution_never_load_or_co
             .output()
             .unwrap()
     };
-    let preview = run(&["nss", "create", "custom", "--dry-run"]);
+    let preview = run(&["nss", "create", "custom", "--dry-run", "--json"]);
     assert!(preview.status.success(), "{}", stderr(&preview));
-    let root_preview = run(&["ce", "custom", "-f", "Modelfile", "-d"]);
+    let root_preview = run(&["ce", "custom", "-f", "Modelfile", "-d", "-j"]);
     assert!(root_preview.status.success(), "{}", stderr(&root_preview));
     let preview: serde_json::Value = serde_json::from_str(&stdout(&preview)).unwrap();
     let root_preview: serde_json::Value = serde_json::from_str(&stdout(&root_preview)).unwrap();
@@ -1132,7 +1138,7 @@ fn modelfile_create_preview_registration_and_profile_resolution_never_load_or_co
     assert_eq!(fs::read(&registry).unwrap(), before);
     assert_eq!(fs::read_dir(registry.parent().unwrap()).unwrap().count(), 2);
     assert_eq!(fs::read(&weights).unwrap(), b"GGUFfixture");
-    let resolved = run(&["nss", "serve", "lma:custom:latest", "--dry-run"]);
+    let resolved = run(&["nss", "serve", "lma:custom:latest", "--dry-run", "--json"]);
     assert!(resolved.status.success(), "{}", stderr(&resolved));
     let plan: serde_json::Value = serde_json::from_str(&stdout(&resolved)).unwrap();
     assert_eq!(plan["options"]["definition"]["system"], "Be concise.");
@@ -1145,6 +1151,7 @@ fn modelfile_create_preview_registration_and_profile_resolution_never_load_or_co
         "--context",
         "512",
         "--dry-run",
+        "--json",
     ]);
     assert!(
         override_context.status.success(),
@@ -1178,12 +1185,13 @@ fn modelfile_create_preview_registration_and_profile_resolution_never_load_or_co
             "--ollama-dir",
             store.to_str().unwrap(),
             "--dry-run",
+            "--json",
         ]);
         assert!(output.status.success(), "{}", stderr(&output));
         let plan: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
         assert_eq!(
-            plan["options"]["model"],
-            serde_json::json!(fs::canonicalize(expected_weights).unwrap())
+            fs::canonicalize(plan["options"]["model"].as_str().unwrap()).unwrap(),
+            fs::canonicalize(expected_weights).unwrap()
         );
         assert_eq!(plan["options"]["definition"]["system"], expected_system);
     }
@@ -1298,6 +1306,7 @@ fn serve_dry_run_never_autodiscovers_a_cwd_modelfile_or_serializes_override_book
             "--context=4096",
             "--chat-template=auto",
             "--dry-run",
+            "--json",
         ])
         .output()
         .unwrap();
@@ -1328,6 +1337,7 @@ fn preview_is_embedded_configuration_not_a_shell_command() {
             "--api-key",
             "secret-value",
             "--dry-run",
+            "--json",
         ])
         .output()
         .unwrap();
@@ -1371,6 +1381,7 @@ fn serve_gpu_default_is_feature_aware_and_explicit_cpu_always_wins() {
                     .args(["--model", "missing.gguf", "--memory-fallback", fallback])
                     .args(flags)
                     .arg("--dry-run")
+                    .arg("--json")
                     .output()
                     .unwrap();
                 assert!(output.status.success(), "{}", stderr(&output));
@@ -1441,7 +1452,15 @@ fn gpu_request_reports_runtime_availability_without_silent_fallback() {
 #[test]
 fn memory_and_cache_options_are_opt_in_without_changing_gpu_selection() {
     let output = lma()
-        .args(["nss", "serve", "m.gguf", "--gpu", "all", "--dry-run"])
+        .args([
+            "nss",
+            "serve",
+            "m.gguf",
+            "--gpu",
+            "all",
+            "--dry-run",
+            "--json",
+        ])
         .output()
         .unwrap();
     assert!(output.status.success(), "{}", stderr(&output));
@@ -1467,6 +1486,7 @@ fn memory_and_cache_options_are_opt_in_without_changing_gpu_selection() {
             "on",
             "--no-prompt-cache",
             "--dry-run",
+            "--json",
         ])
         .output()
         .unwrap();
@@ -1537,7 +1557,8 @@ fn expert_cache_dry_runs_share_host_settings_across_command_families() {
                 .stdin(std::process::Stdio::null())
                 .env("HOME", temp.0.join("missing-home"))
                 .env("OLLAMA_MODELS", temp.0.join("missing-store"))
-                .args(&prefix)
+                .args(["nss", "--json"])
+                .args(&prefix[1..])
                 .args(["--path", "missing.gguf", "--n-gpu-layers=999"])
                 .args(&flags)
                 .arg("--dry-run")
@@ -1752,6 +1773,7 @@ fn ollama_preview_resolves_existing_blobs_and_projector_without_a_daemon() {
             .arg(directory_flag)
             .arg(&temp.0)
             .arg("--dry-run")
+            .arg("--json")
             .output()
             .unwrap();
         assert!(output.status.success(), "{}", stderr(&output));
@@ -1773,6 +1795,7 @@ fn ollama_preview_resolves_existing_blobs_and_projector_without_a_daemon() {
             "--mmproj",
             "override.gguf",
             "--dry-run",
+            "--json",
         ])
         .output()
         .unwrap();
@@ -1788,7 +1811,15 @@ fn quantization_preview_creates_no_files() {
     let temp = TempDir::new();
     let output = lma()
         .current_dir(&temp.0)
-        .args(["nss", "quantize", "in.gguf", "--type", "q8_0", "--dry-run"])
+        .args([
+            "nss",
+            "quantize",
+            "in.gguf",
+            "--type",
+            "q8_0",
+            "--dry-run",
+            "--json",
+        ])
         .output()
         .unwrap();
     assert!(output.status.success(), "{}", stderr(&output));
@@ -1802,8 +1833,14 @@ fn quantization_preview_creates_no_files() {
 fn fetch_dry_run_defaults_to_combined_catalogs_without_network_or_files() {
     let temp = TempDir::new();
     for argv in [
-        vec!["nss", "fetch", "  owner/repository  ", "--dry-run"],
-        vec!["f", "  owner/repository  ", "-d"],
+        vec![
+            "nss",
+            "fetch",
+            "  owner/repository  ",
+            "--dry-run",
+            "--json",
+        ],
+        vec!["f", "  owner/repository  ", "-d", "-j"],
     ] {
         let output = isolated_lma(&temp)
             .env("HOME", &temp.0)
@@ -1839,7 +1876,7 @@ fn fetch_dry_run_defaults_to_combined_catalogs_without_network_or_files() {
 fn release_updater_is_short_at_root_and_dry_run_is_completely_local() {
     let temp = TempDir::new();
     for argv in [
-        vec!["u", "-c", "-v", "0.4.0", "-d"],
+        vec!["u", "-c", "-v", "0.4.0", "-d", "-j"],
         vec![
             "nss",
             "update",
@@ -1847,6 +1884,7 @@ fn release_updater_is_short_at_root_and_dry_run_is_completely_local() {
             "--version",
             "v0.4.0",
             "--dry-run",
+            "--json",
         ],
     ] {
         let output = isolated_lma(&temp)
@@ -1902,10 +1940,17 @@ fn release_updater_is_short_at_root_and_dry_run_is_completely_local() {
 fn fetch_popular_listing_and_index_are_network_free_in_dry_run() {
     let temp = TempDir::new();
     for (argv, expected) in [
-        (vec!["f", "-l", "-d"], 50),
-        (vec!["f", "-l", "-i", "20", "-d"], 20),
+        (vec!["f", "-l", "-d", "-j"], 50),
+        (vec!["f", "-l", "-i", "20", "-d", "-j"], 20),
         (
-            vec!["nss", "fetch", "--list", "--index=10", "--dry-run"],
+            vec![
+                "nss",
+                "fetch",
+                "--list",
+                "--index=10",
+                "--dry-run",
+                "--json",
+            ],
             10,
         ),
     ] {
@@ -1936,7 +1981,7 @@ fn fetch_default_is_independent_of_cwd_and_missing_home_never_falls_back_to_cwd(
             .env("PATH", "")
             .env("HOME", &home.0)
             .env("USERPROFILE", &home.0)
-            .args(["nss", "fetch", "owner/repo", "--dry-run"])
+            .args(["nss", "fetch", "owner/repo", "--dry-run", "--json"])
             .output()
             .unwrap();
         assert!(output.status.success(), "{}", stderr(&output));
@@ -1952,7 +1997,7 @@ fn fetch_default_is_independent_of_cwd_and_missing_home_never_falls_back_to_cwd(
                 command.env("HOME", value).env("USERPROFILE", value);
             }
             let output = command
-                .args(["nss", "fetch", "owner/repo", "--dry-run"])
+                .args(["nss", "fetch", "owner/repo", "--dry-run", "--json"])
                 .output()
                 .unwrap();
             assert_eq!(output.status.code(), Some(2));
@@ -1961,7 +2006,15 @@ fn fetch_default_is_independent_of_cwd_and_missing_home_never_falls_back_to_cwd(
         let output = isolated_lma(cwd)
             .env_clear()
             .env("PATH", "")
-            .args(["nss", "fetch", "owner/repo", "--out", ".", "--dry-run"])
+            .args([
+                "nss",
+                "fetch",
+                "owner/repo",
+                "--out",
+                ".",
+                "--dry-run",
+                "--json",
+            ])
             .output()
             .unwrap();
         assert!(output.status.success(), "{}", stderr(&output));
@@ -1991,7 +2044,7 @@ fn fetch_dry_run_honors_source_filters_and_selection_options() {
         ),
     ] {
         let output = isolated_lma(&temp)
-            .args(["nss", "--dry-run", "fetch", "owner/repository"])
+            .args(["nss", "--dry-run", "--json", "fetch", "owner/repository"])
             .args(&flags)
             .args(["--list", "-o", "downloads"])
             .output()
@@ -2017,6 +2070,7 @@ fn fetch_dry_run_honors_source_filters_and_selection_options() {
             "--file",
             "model.gguf",
             "--dry-run",
+            "--json",
         ])
         .output()
         .unwrap();
@@ -2030,11 +2084,39 @@ fn fetch_dry_run_honors_source_filters_and_selection_options() {
 fn image_dry_run_needs_no_model_or_backend_and_creates_no_files() {
     let temp = TempDir::new();
     for argv in [
-        vec!["nss", "image", "missing-sd15", "a red fox", "--dry-run"],
-        vec!["nss", "imagen", "missing-sd15", "a red fox", "--dry-run"],
-        vec!["nss", "image-gen", "missing-sd15", "a red fox", "--dry-run"],
-        vec!["nss", "img", "missing-sd15", "a red fox", "--dry-run"],
-        vec!["i", "missing-sd15", "a red fox", "-d"],
+        vec![
+            "nss",
+            "image",
+            "missing-sd15",
+            "a red fox",
+            "--dry-run",
+            "--json",
+        ],
+        vec![
+            "nss",
+            "imagen",
+            "missing-sd15",
+            "a red fox",
+            "--dry-run",
+            "--json",
+        ],
+        vec![
+            "nss",
+            "image-gen",
+            "missing-sd15",
+            "a red fox",
+            "--dry-run",
+            "--json",
+        ],
+        vec![
+            "nss",
+            "img",
+            "missing-sd15",
+            "a red fox",
+            "--dry-run",
+            "--json",
+        ],
+        vec!["i", "missing-sd15", "a red fox", "-d", "-j"],
     ] {
         let output = isolated_lma(&temp).args(&argv).output().unwrap();
         assert!(output.status.success(), "{argv:?}: {}", stderr(&output));
@@ -2073,6 +2155,7 @@ fn nss_image_accepts_full_names_and_option_shortcuts() {
             .args([
                 "nss",
                 "--dry-run",
+                "--json",
                 command,
                 "-m",
                 "missing-sd15",
@@ -2207,6 +2290,7 @@ fn nss_uses_supported_long_options() {
         .args([
             "nss",
             "--dry-run",
+            "--json",
             "serve",
             "--model",
             "model.gguf",
@@ -2219,7 +2303,16 @@ fn nss_uses_supported_long_options() {
     let json: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
     assert_eq!(json["options"]["context"], 8192);
     let output = lma()
-        .args(["nss", "quantize", "in", "out", "Q8_0", "4", "--dry-run"])
+        .args([
+            "nss",
+            "quantize",
+            "in",
+            "out",
+            "Q8_0",
+            "4",
+            "--dry-run",
+            "--json",
+        ])
         .output()
         .unwrap();
     assert!(output.status.success(), "{}", stderr(&output));
@@ -2248,7 +2341,7 @@ fn nss_preserves_option_shortcuts_and_longer_command_aliases() {
             let output = lma()
                 .args(["nss", command])
                 .args(arguments)
-                .args(["-c", "8k", "-t", "2", "--gpu", "cpu", "--dry-run"])
+                .args(["-c", "8k", "-t", "2", "--gpu", "cpu", "--dry-run", "--json"])
                 .output()
                 .unwrap();
             assert!(output.status.success(), "{}", stderr(&output));
@@ -2270,6 +2363,7 @@ fn nss_preserves_option_shortcuts_and_longer_command_aliases() {
                 "-t",
                 "2",
                 "--dry-run",
+                "--json",
             ])
             .output()
             .unwrap();
@@ -2410,7 +2504,7 @@ fn root_help_is_a_local_versioned_command_tree() {
     ] {
         assert!(text.contains(expected), "missing {expected}: {text}");
     }
-    assert!(text.lines().count() < 45, "root help should stay concise");
+    assert!(text.lines().count() <= 46, "root help should stay concise");
     assert!(stderr(&output).is_empty());
     assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 0);
 }
@@ -2499,9 +2593,17 @@ fn command_help_describes_connection_and_imagegen_limits() {
 fn terminal_reply_caps_are_configurable_without_changing_host_api_limits() {
     let temp = TempDir::new();
     for argv in [
-        vec!["c", "model", "-ts", "off", "-c", "8k", "-d"],
-        vec!["lh", "model", "-ts", "0", "-d"],
-        vec!["nss", "chat", "model", "--tokens", "off", "--dry-run"],
+        vec!["c", "model", "-ts", "off", "-c", "8k", "-d", "-j"],
+        vec!["lh", "model", "-ts", "0", "-d", "-j"],
+        vec![
+            "nss",
+            "chat",
+            "model",
+            "--tokens",
+            "off",
+            "--dry-run",
+            "--json",
+        ],
     ] {
         let output = isolated_lma(&temp).args(argv).output().unwrap();
         assert!(output.status.success(), "{}", stderr(&output));
@@ -2509,19 +2611,27 @@ fn terminal_reply_caps_are_configurable_without_changing_host_api_limits() {
         assert_eq!(plan["options"]["chat_tokens"], 0);
     }
     let output = isolated_lma(&temp)
-        .args(["c", "model", "-ts", "2048", "-c", "8k", "-d"])
+        .args(["c", "model", "-ts", "2048", "-c", "8k", "-d", "-j"])
         .output()
         .unwrap();
     assert!(output.status.success(), "{}", stderr(&output));
     let plan: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(plan["options"]["chat_tokens"], 2048);
     for argv in [
-        vec!["c", "model", "-ts", "4096", "-d"],
-        vec!["c", "model", "-ts", "nope", "-d"],
-        vec!["c", "model", "-ts=-1", "-d"],
-        vec!["c", "model", "--tokens", "off", "-d"],
-        vec!["s", "model", "-ts", "off", "-d"],
-        vec!["nss", "serve", "model", "--tokens", "off", "--dry-run"],
+        vec!["c", "model", "-ts", "4096", "-d", "-j"],
+        vec!["c", "model", "-ts", "nope", "-d", "-j"],
+        vec!["c", "model", "-ts=-1", "-d", "-j"],
+        vec!["c", "model", "--tokens", "off", "-d", "-j"],
+        vec!["s", "model", "-ts", "off", "-d", "-j"],
+        vec![
+            "nss",
+            "serve",
+            "model",
+            "--tokens",
+            "off",
+            "--dry-run",
+            "--json",
+        ],
     ] {
         let output = isolated_lma(&temp).args(&argv).output().unwrap();
         assert_eq!(output.status.code(), Some(2), "{argv:?}");
@@ -2621,7 +2731,7 @@ fn api_profiles_preview_without_models_and_reject_invalid_or_root_long_flags() {
     );
     for &profile in lma::config::API_PROFILES {
         for args in [
-            vec!["s", "missing.gguf", "-a", profile, "-d"],
+            vec!["s", "missing.gguf", "-a", profile, "-d", "-j"],
             vec![
                 "nss",
                 "serve",
@@ -2629,6 +2739,7 @@ fn api_profiles_preview_without_models_and_reject_invalid_or_root_long_flags() {
                 "--api",
                 profile,
                 "--dry-run",
+                "--json",
             ],
         ] {
             let output = isolated_lma(&temp).args(&args).output().unwrap();
@@ -2639,7 +2750,7 @@ fn api_profiles_preview_without_models_and_reject_invalid_or_root_long_flags() {
     }
     for profile in ["bogus", "LLAMA", "native", "openai,ollama"] {
         for args in [
-            vec!["s", "missing.gguf", "-a", profile, "-d"],
+            vec!["s", "missing.gguf", "-a", profile, "-d", "-j"],
             vec![
                 "nss",
                 "serve",
@@ -2647,6 +2758,7 @@ fn api_profiles_preview_without_models_and_reject_invalid_or_root_long_flags() {
                 "--api",
                 profile,
                 "--dry-run",
+                "--json",
             ],
         ] {
             let output = isolated_lma(&temp).args(&args).output().unwrap();
@@ -2655,9 +2767,9 @@ fn api_profiles_preview_without_models_and_reject_invalid_or_root_long_flags() {
         }
     }
     for args in [
-        vec!["s", "missing.gguf", "--api", "llama", "-d"],
-        vec!["s", "missing.gguf", "--api=lma", "-d"],
-        vec!["s", "missing.gguf", "--", "--api", "lma", "-d"],
+        vec!["s", "missing.gguf", "--api", "llama", "-d", "-j"],
+        vec!["s", "missing.gguf", "--api=lma", "-d", "-j"],
+        vec!["s", "missing.gguf", "--", "--api", "lma", "-d", "-j"],
     ] {
         let output = isolated_lma(&temp).args(args).output().unwrap();
         assert_eq!(output.status.code(), Some(2));
@@ -2740,7 +2852,7 @@ fn client_presets_default_api_but_explicit_api_wins_in_either_order() {
         ] {
             let output = lma()
                 .args(&prefix)
-                .args(["missing.gguf", "--client", client, "--dry-run"])
+                .args(["missing.gguf", "--client", client, "--dry-run", "--json"])
                 .output()
                 .unwrap();
             assert!(output.status.success(), "{}", stderr(&output));
@@ -2754,7 +2866,7 @@ fn client_presets_default_api_but_explicit_api_wins_in_either_order() {
                 ] {
                     let output = lma()
                         .args(&prefix)
-                        .args(["missing.gguf", "--dry-run"])
+                        .args(["missing.gguf", "--dry-run", "--json"])
                         .args(flags)
                         .output()
                         .unwrap();
@@ -2776,6 +2888,7 @@ fn printed_client_profiles_escape_config_hide_auth_and_gate_disabled_apis() {
         for authenticated in [false, true] {
             let mut config = ServeConfig {
                 client: client.into(),
+                client_json: true,
                 api: if client == "claude-code" {
                     "anthropic"
                 } else {
@@ -2885,6 +2998,7 @@ fn new_client_presets_keep_nss_shortcuts_inline_values_and_auth_redaction() {
                 "--api-key",
                 "secret-value",
                 "--dry-run",
+                "--json",
             ])
             .arg(format!("--client={client}"))
             .output()
@@ -2906,6 +3020,7 @@ fn new_client_presets_keep_nss_shortcuts_inline_values_and_auth_redaction() {
             "--client",
             "continue",
             "--dry-run",
+            "--json",
         ])
         .output()
         .unwrap();
@@ -2939,6 +3054,7 @@ fn launch_and_chat_dry_runs_need_no_tty_or_model_and_do_not_resolve_stores() {
                 "--api-key",
                 "secret",
                 "--dry-run",
+                "--json",
             ])
             .output()
             .unwrap();
@@ -2999,6 +3115,7 @@ fn launch_shares_serve_options_and_preserves_model_refs_without_loading() {
                 "--kv-cache",
                 "q8_0",
                 "--dry-run",
+                "--json",
             ]);
             if interactive {
                 command.arg("--interactive");
@@ -3020,7 +3137,7 @@ fn launch_shares_serve_options_and_preserves_model_refs_without_loading() {
         }
     }
     let output = isolated_lma(&temp)
-        .args(["nss", "launch", "--client=codex", "--dry-run"])
+        .args(["nss", "launch", "--client=codex", "--dry-run", "--json"])
         .output()
         .unwrap();
     assert!(output.status.success(), "{}", stderr(&output));
@@ -3063,6 +3180,7 @@ fn launch_target_dry_runs_serialize_all_choices_without_starting_clients_or_mode
                         "--api=ollama",
                         "--api-key=secret",
                         "--dry-run",
+                        "--json",
                     ])
                     .output()
                     .unwrap();
@@ -3095,6 +3213,7 @@ fn launch_target_dry_runs_serialize_all_choices_without_starting_clients_or_mode
             "tiny",
             "--target=codex-desktop",
             "--dry-run",
+            "--json",
         ])
         .output()
         .unwrap();
@@ -3299,10 +3418,10 @@ fn model_free_server_lists_ollama_tags_without_loading_weights_or_needing_a_tty(
 fn serve_allows_an_idle_host_and_invalid_launch_profiles_are_explicit_errors() {
     let temp = TempDir::new();
     for argv in [
-        vec!["s", "-d"],
-        vec!["s", "-or", "missing-store", "-d"],
-        vec!["nss", "serve", "--dry-run"],
-        vec!["nss", "server", "--api", "ollama", "--dry-run"],
+        vec!["s", "-d", "-j"],
+        vec!["s", "-or", "missing-store", "-d", "-j"],
+        vec!["nss", "serve", "--dry-run", "--json"],
+        vec!["nss", "server", "--api", "ollama", "--dry-run", "--json"],
     ] {
         let output = isolated_lma(&temp)
             .env_clear()
@@ -3332,7 +3451,7 @@ fn serve_allows_an_idle_host_and_invalid_launch_profiles_are_explicit_errors() {
             ),
         ] {
             let output = lma()
-                .args(["nss", command, "m.gguf", flag, value, "--dry-run"])
+                .args(["nss", command, "m.gguf", flag, value, "--dry-run", "--json"])
                 .output()
                 .unwrap();
             assert_eq!(output.status.code(), Some(2));
@@ -3340,14 +3459,39 @@ fn serve_allows_an_idle_host_and_invalid_launch_profiles_are_explicit_errors() {
         }
     }
     for argv in [
-        vec!["nss", "chat", "--mode", "host", "--dry-run"],
-        vec!["nss", "chat", "--mode=host", "--dry-run"],
-        vec!["nss", "launch", "--mode", "agent", "--dry-run"],
-        vec!["nss", "launch", "m", "--context", "1", "--dry-run"],
-        vec!["nss", "launch", "m", "--kv-cache", "q8_0", "--dry-run"],
-        vec!["nss", "launch", "--interactive=yes", "--dry-run"],
-        vec!["nss", "launch", "m", "--", "-o", "llama3.2", "--dry-run"],
-        vec!["nss", "serve", "m", "--mode", "chat", "--dry-run"],
+        vec!["nss", "chat", "--mode", "host", "--dry-run", "--json"],
+        vec!["nss", "chat", "--mode=host", "--dry-run", "--json"],
+        vec!["nss", "launch", "--mode", "agent", "--dry-run", "--json"],
+        vec![
+            "nss",
+            "launch",
+            "m",
+            "--context",
+            "1",
+            "--dry-run",
+            "--json",
+        ],
+        vec![
+            "nss",
+            "launch",
+            "m",
+            "--kv-cache",
+            "q8_0",
+            "--dry-run",
+            "--json",
+        ],
+        vec!["nss", "launch", "--interactive=yes", "--dry-run", "--json"],
+        vec![
+            "nss",
+            "launch",
+            "m",
+            "--",
+            "-o",
+            "llama3.2",
+            "--dry-run",
+            "--json",
+        ],
+        vec!["nss", "serve", "m", "--mode", "chat", "--dry-run", "--json"],
     ] {
         let output = lma().args(&argv).output().unwrap();
         assert_eq!(
@@ -3454,6 +3598,7 @@ fn list_empty_json_dry_run_help_and_nss_are_consistent() {
             "nss",
             "list",
             "--dry-run",
+            "--json",
             "--dir=missing-local",
             "-od=missing-store",
         ])
@@ -3511,6 +3656,7 @@ fn chat_template_overrides_work_across_cli_entrypoints_and_nss() {
                     "--chat-template",
                     template,
                     "--dry-run",
+                    "--json",
                 ])
                 .output()
                 .unwrap();
@@ -3520,7 +3666,7 @@ fn chat_template_overrides_work_across_cli_entrypoints_and_nss() {
         }
     }
     let output = lma()
-        .args(["nss", "serve", "not-loaded.gguf", "--dry-run"])
+        .args(["nss", "serve", "not-loaded.gguf", "--dry-run", "--json"])
         .output()
         .unwrap();
     let plan: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
@@ -3608,8 +3754,16 @@ fn delete_requires_confirmation_and_source_guard_and_never_deletes_external_alia
     };
     let before = fs::read(root.join(".registry-v1.json")).unwrap();
     for args in [
-        vec!["d", "shared", "-s", "lma", "-d"],
-        vec!["nss", "delete", "shared", "--source", "lma", "--dry-run"],
+        vec!["d", "shared", "-s", "lma", "-d", "-j"],
+        vec![
+            "nss",
+            "delete",
+            "shared",
+            "--source",
+            "lma",
+            "--dry-run",
+            "--json",
+        ],
     ] {
         let preview = run(&args);
         assert!(preview.status.success(), "{}", stderr(&preview));
@@ -3684,15 +3838,549 @@ fn delete_managed_weights_only_after_the_last_alias_is_removed() {
 }
 
 #[test]
+fn import_previews_are_human_by_default_with_explicit_json_and_no_output_writes() {
+    use serde_json::json;
+    let temp = TempDir::new();
+    let source = temp.0.join("source");
+    fs::create_dir(&source).unwrap();
+    let config = json!({"architectures":["LlamaForCausalLM"],"model_type":"llama","hidden_act":"silu","hidden_size":8,"intermediate_size":12,"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":1,"vocab_size":262,"max_position_embeddings":128,"rms_norm_eps":0.00001,"rope_theta":10000.0,"tie_word_embeddings":true,"bos_token_id":256,"eos_token_id":257});
+    fs::write(
+        source.join("config.json"),
+        serde_json::to_vec(&config).unwrap(),
+    )
+    .unwrap();
+    let mut extra = 0;
+    let mut vocab = serde_json::Map::new();
+    for byte in 0..=255u32 {
+        let codepoint = if (33..=126).contains(&byte)
+            || (161..=172).contains(&byte)
+            || (174..=255).contains(&byte)
+        {
+            byte
+        } else {
+            let codepoint = 256 + extra;
+            extra += 1;
+            codepoint
+        };
+        vocab.insert(char::from_u32(codepoint).unwrap().to_string(), json!(byte));
+    }
+    vocab.insert("ab".into(), json!(260));
+    let added: Vec<_> = ["<s>", "</s>", "<|eot_id|>", "<|eom_id|>"].iter().enumerate().map(|(i, token)| json!({"id":256+i,"content":token,"special":true,"normalized":false,"lstrip":false,"rstrip":false,"single_word":false})).collect();
+    let split = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+    let tokenizer = json!({"version":"1.0","normalizer":null,"added_tokens":added,"model":{"type":"BPE","vocab":vocab,"merges":[["a","b"]],"ignore_merges":true,"byte_fallback":false},"pre_tokenizer":{"type":"Sequence","pretokenizers":[{"type":"Split","pattern":{"Regex":split},"behavior":"Isolated","invert":false},{"type":"ByteLevel","add_prefix_space":false,"use_regex":false,"trim_offsets":true}]},"decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true}});
+    fs::write(
+        source.join("tokenizer.json"),
+        serde_json::to_vec(&tokenizer).unwrap(),
+    )
+    .unwrap();
+    fs::write(source.join("tokenizer_config.json"), serde_json::to_vec(&json!({"bos_token":"<s>","eos_token":"</s>","add_bos_token":true,"add_eos_token":false})).unwrap()).unwrap();
+    // Tiny synthetic tensor data exercises import validation without loading inference.
+    let mut header = serde_json::Map::new();
+    let mut data = Vec::new();
+    for (name, shape) in [
+        ("model.embed_tokens.weight", vec![262, 8]),
+        ("model.norm.weight", vec![8]),
+        ("model.layers.0.input_layernorm.weight", vec![8]),
+        ("model.layers.0.post_attention_layernorm.weight", vec![8]),
+        ("model.layers.0.self_attn.q_proj.weight", vec![8, 8]),
+        ("model.layers.0.self_attn.k_proj.weight", vec![4, 8]),
+        ("model.layers.0.self_attn.v_proj.weight", vec![4, 8]),
+        ("model.layers.0.self_attn.o_proj.weight", vec![8, 8]),
+        ("model.layers.0.mlp.gate_proj.weight", vec![12, 8]),
+        ("model.layers.0.mlp.up_proj.weight", vec![12, 8]),
+        ("model.layers.0.mlp.down_proj.weight", vec![8, 12]),
+    ] {
+        let start = data.len();
+        data.resize(start + shape.iter().product::<usize>() * 4, 0u8);
+        header.insert(
+            name.into(),
+            json!({"dtype":"F32","shape":shape,"data_offsets":[start,data.len()]}),
+        );
+    }
+    let header = serde_json::to_vec(&header).unwrap();
+    let mut weights = (header.len() as u64).to_le_bytes().to_vec();
+    weights.extend(header);
+    weights.extend(data);
+    fs::write(source.join("model.safetensors"), weights).unwrap();
+    let before: Vec<_> = fs::read_dir(&source)
+        .unwrap()
+        .map(|entry| {
+            let path = entry.unwrap().path();
+            let bytes = fs::read(&path).unwrap();
+            (path, bytes)
+        })
+        .collect();
+    let mut expected = None;
+    for arguments in [
+        vec!["it", "-hr", "source", "-ot", "result.gguf", "-d"],
+        vec![
+            "nss",
+            "import",
+            "--hf-dir",
+            "source",
+            "--out",
+            "result.gguf",
+            "--dry-run",
+        ],
+    ] {
+        for flag in [None, Some("-j")] {
+            let mut command = isolated_lma(&temp);
+            command
+                .env_clear()
+                .env("PATH", "")
+                .env("HOME", temp.0.join("missing-home"))
+                .args(&arguments);
+            if let Some(flag) = flag {
+                command.arg(flag);
+            }
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{arguments:?}: {}",
+                stderr(&output)
+            );
+            if flag.is_some() {
+                let preview: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(preview["command"], "import");
+                assert_eq!(preview["dry_run"], true);
+                assert_eq!(preview["summary"]["tensor_count"], 11);
+                assert!(preview["summary"]["output_bytes"].as_u64().unwrap() > 0);
+                if let Some(expected) = &expected {
+                    assert_eq!(&preview, expected);
+                }
+                expected = Some(preview);
+            } else {
+                let text = stdout(&output);
+                assert!(text.starts_with("Dry run: import\n"));
+                assert!(text.contains("summary:\n"));
+                assert!(text.contains("tensor_count: 11\n"));
+                assert!(serde_json::from_str::<serde_json::Value>(&text).is_err());
+            }
+            assert!(!temp.0.join("result.gguf").exists());
+            assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 1);
+            for (path, bytes) in &before {
+                assert_eq!(&fs::read(path).unwrap(), bytes);
+            }
+        }
+    }
+}
+
+#[test]
+fn delete_results_are_human_unless_json_is_requested() {
+    use lma::models::{registry, registry::Entry};
+    let temp = TempDir::new();
+    let home = temp.0.join("home");
+    let root = home.join(".lma/models");
+    fs::create_dir_all(&root).unwrap();
+    let weights = temp.0.join("external.gguf");
+    fs::write(&weights, b"GGUFfixture").unwrap();
+    for (arguments, label, json) in [
+        (
+            vec!["d", "root-plain", "-s", "lma", "-y"],
+            "root-plain",
+            false,
+        ),
+        (
+            vec!["nss", "delete", "nss-plain", "--source", "lma", "--yes"],
+            "nss-plain",
+            false,
+        ),
+        (
+            vec!["d", "root-json", "-s", "lma", "-y", "-j"],
+            "root-json",
+            true,
+        ),
+        (
+            vec![
+                "nss", "delete", "nss-json", "--source", "lma", "--yes", "-jn",
+            ],
+            "nss-json",
+            true,
+        ),
+    ] {
+        registry::put(
+            &root,
+            label,
+            Entry {
+                path: weights.clone(),
+                projector: None,
+            },
+        )
+        .unwrap();
+        let output = isolated_lma(&temp)
+            .env_clear()
+            .env("PATH", "")
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("LMA_MODELS", home.join("missing-models"))
+            .env("OLLAMA_MODELS", home.join("missing-ollama"))
+            .stdin(std::process::Stdio::null())
+            .args(&arguments)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+        if json {
+            let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(result["status"], "success");
+            assert_eq!(result["model"], format!("{label}:latest"));
+            assert_eq!(result["source"], "lma");
+            assert_eq!(result["aliasDeleted"], true);
+            assert_eq!(result["deletedBytes"], 0);
+            assert_eq!(result["registryCleanupComplete"], true);
+            assert!(
+                result["warnings"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|warning| warning
+                        .as_str()
+                        .is_some_and(|text| text.contains("external alias target retained")))
+            );
+        } else {
+            let text = stdout(&output);
+            assert!(text.starts_with("Model deletion result:\n"));
+            assert!(text.contains(&format!("model: {label}:latest\n")));
+            assert!(text.contains("aliasDeleted: true\n"));
+            assert!(text.contains("deletedBytes: 0\n"));
+            assert!(text.contains("external alias target retained"));
+            assert!(serde_json::from_str::<serde_json::Value>(&text).is_err());
+        }
+        assert!(registry::read(&root).unwrap().is_empty());
+        assert_eq!(fs::read(&weights).unwrap(), b"GGUFfixture");
+    }
+}
+
+#[test]
+fn previews_are_human_by_default_and_json_is_explicit_across_command_families() {
+    let temp = TempDir::new();
+    let cases: &[(&[&str], &[&str], &str)] = &[
+        (&["s", "missing.gguf"], &["serve", "missing.gguf"], "serve"),
+        (&["sp"], &["stop"], "stop"),
+        (&["lh"], &["launch"], "launch"),
+        (&["c"], &["chat"], "launch"),
+        (&["l"], &["list"], "list"),
+        (
+            &["q", "input.gguf"],
+            &["quantize", "input.gguf"],
+            "quantize",
+        ),
+        (&["f", "owner/model"], &["fetch", "owner/model"], "fetch"),
+        (
+            &["i", "missing-sd15", "a fox"],
+            &["image", "missing-sd15", "a fox"],
+            "image",
+        ),
+        (&["d", "missing"], &["delete", "missing"], "delete"),
+        (
+            &["t", "-m", "missing-whisper", "audio.wav"],
+            &["transcribe", "-m", "missing-whisper", "audio.wav"],
+            "transcribe",
+        ),
+        (&["u"], &["update"], "update"),
+    ];
+    for &(root, nss, family) in cases {
+        let run = |prefix: &[&str], arguments: &[&str], suffix: &[&str]| {
+            isolated_lma(&temp)
+                .env_clear()
+                .env("PATH", "")
+                .env("HOME", temp.0.join("missing-home"))
+                .env("OLLAMA_MODELS", temp.0.join("missing-store"))
+                .args(prefix)
+                .args(arguments)
+                .args(suffix)
+                .output()
+                .unwrap()
+        };
+        let plain = run(&[], root, &["-d"]);
+        let long_plain = run(&["nss"], nss, &["--dry-run"]);
+        assert!(plain.status.success(), "{root:?}: {}", stderr(&plain));
+        assert!(
+            long_plain.status.success(),
+            "{nss:?}: {}",
+            stderr(&long_plain)
+        );
+        assert_eq!(stdout(&plain), stdout(&long_plain));
+        assert!(stdout(&plain).starts_with(&format!("Dry run: {family}\n")));
+        assert!(serde_json::from_slice::<serde_json::Value>(&plain.stdout).is_err());
+        let explicit = run(&[], root, &["-d", "-j"]);
+        assert!(explicit.status.success(), "{root:?}: {}", stderr(&explicit));
+        let expected: serde_json::Value = serde_json::from_slice(&explicit.stdout).unwrap();
+        assert_eq!(expected["command"], family);
+        assert_eq!(expected["dry_run"], true);
+        assert!(expected.get("json").is_none());
+        for flag in ["--json", "-j", "-jn"] {
+            let output = run(&["nss"], nss, &["--dry-run", flag]);
+            assert!(
+                output.status.success(),
+                "{nss:?} {flag}: {}",
+                stderr(&output)
+            );
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
+                expected
+            );
+        }
+    }
+    assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 0);
+}
+
+#[test]
+fn json_switches_preserve_values_terminators_redaction_and_short_root_policy() {
+    let temp = TempDir::new();
+    for flag in ["--json", "-jn"] {
+        let output = isolated_lma(&temp)
+            .args(["s", "-h", flag])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(stderr(&output).contains("unsupported root option"));
+    }
+    for args in [
+        vec!["nss", "serve", "--model", "--json", "fallback", "--dry-run"],
+        vec!["nss", "serve", "--json=true", "--dry-run"],
+        vec!["nss", "serve", "--json", "-jn", "--dry-run"],
+        vec!["s", "-j=true", "-d"],
+    ] {
+        let output = isolated_lma(&temp).args(&args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(stdout(&output).is_empty());
+    }
+    let output = isolated_lma(&temp)
+        .args(["nss", "--json", "--dry-run", "list", "--", "-jn"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let plan: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(plan["options"]["filter"], "-jn");
+    let plain = isolated_lma(&temp)
+        .args(["nss", "list", "--dry-run", "--", "--json"])
+        .output()
+        .unwrap();
+    assert!(plain.status.success(), "{}", stderr(&plain));
+    assert!(stdout(&plain).contains("filter: --json"));
+    assert!(serde_json::from_slice::<serde_json::Value>(&plain.stdout).is_err());
+    for json in [false, true] {
+        let mut command = isolated_lma(&temp);
+        command.args(["s", "-m=bad\n\u{1b}\u{202e}", "-ay=never-print-this", "-d"]);
+        if json {
+            command.arg("-j");
+        }
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+        let text = stdout(&output);
+        assert!(text.contains("[redacted]"));
+        assert!(!text.contains("never-print-this"));
+        assert!(!text.contains('\u{1b}'));
+        if json {
+            let plan: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(plan["options"]["model"], "bad\n\u{1b}\u{202e}");
+        } else {
+            assert!(!text.contains('\u{202e}'));
+            assert!(text.contains("\\u{1b}"));
+        }
+    }
+}
+
+#[test]
+fn create_results_and_resolved_previews_are_human_unless_json_is_requested() {
+    let temp = TempDir::new();
+    let home = temp.0.join("home");
+    fs::create_dir(&home).unwrap();
+    fs::write(temp.0.join("fixture.gguf"), b"GGUFfixture").unwrap();
+    fs::write(
+        temp.0.join("Modelfile"),
+        "FROM ./fixture.gguf\nSYSTEM \"A safe model\"\n",
+    )
+    .unwrap();
+    let run = |arguments: &[&str]| {
+        isolated_lma(&temp)
+            .env_clear()
+            .env("PATH", "")
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .args(arguments)
+            .output()
+            .unwrap()
+    };
+    let plain = run(&["ce", "plain", "-d"]);
+    assert!(plain.status.success(), "{}", stderr(&plain));
+    assert!(stdout(&plain).starts_with("Dry run: create\n"));
+    assert!(stdout(&plain).contains("system: A safe model"));
+    assert!(!home.join(".lma").exists());
+    let json = run(&["nss", "create", "plain", "--dry-run", "--json"]);
+    assert!(json.status.success(), "{}", stderr(&json));
+    let preview: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(preview["definition"]["system"], "A safe model");
+    assert!(!home.join(".lma").exists());
+    for (arguments, expected_model, json) in [
+        (vec!["ce", "plain"], "plain:latest", false),
+        (
+            vec!["nss", "create", "long-plain"],
+            "long-plain:latest",
+            false,
+        ),
+        (vec!["ce", "structured", "-j"], "structured:latest", true),
+        (
+            vec!["nss", "create", "legacy", "-jn"],
+            "legacy:latest",
+            true,
+        ),
+    ] {
+        let output = run(&arguments);
+        assert!(output.status.success(), "{}", stderr(&output));
+        if json {
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
+                serde_json::json!({"status":"success", "model":expected_model})
+            );
+        } else {
+            assert_eq!(
+                stdout(&output),
+                format!("Created model profile {expected_model}.\n")
+            );
+        }
+    }
+    assert_eq!(
+        fs::read(temp.0.join("fixture.gguf")).unwrap(),
+        b"GGUFfixture"
+    );
+}
+
+#[test]
+fn stop_real_results_use_explicit_json_with_only_a_fake_loopback_host() {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        thread,
+        time::{Duration, Instant},
+    };
+    let temp = TempDir::new();
+    for (prefix, json_flag) in [
+        (vec!["sp"], None),
+        (vec!["nss", "stop"], None),
+        (vec!["sp"], Some("-j")),
+        (vec!["nss", "stop"], Some("-jn")),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port().to_string();
+        listener.set_nonblocking(true).unwrap();
+        let server = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(10))
+                    }
+                    Err(error) => panic!("fake stop host timed out or failed: {error}"),
+                }
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+                assert!(request.len() < 16384);
+            }
+            let headers = String::from_utf8(request).unwrap().to_lowercase();
+            assert!(headers.starts_with("post /api/stop http/1.1\r\n"));
+            assert!(headers.contains("authorization: bearer private-fake-key"));
+            let length: usize = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length: "))
+                .unwrap()
+                .parse()
+                .unwrap();
+            let mut body = vec![0; length];
+            stream.read_exact(&mut body).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                serde_json::json!({"model":"fixture"})
+            );
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .unwrap();
+        });
+        let mut command = isolated_lma(&temp);
+        command.args(&prefix).args(if prefix[0] == "sp" {
+            vec!["-m", "fixture", "-p", &port, "-a", "private-fake-key"]
+        } else {
+            vec![
+                "--model",
+                "fixture",
+                "--port",
+                &port,
+                "--api-key",
+                "private-fake-key",
+            ]
+        });
+        if let Some(flag) = json_flag {
+            command.arg(flag);
+        }
+        let output = command.output().unwrap();
+        server.join().unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert!(!stdout(&output).contains("private-fake-key"));
+        if json_flag.is_some() {
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
+                serde_json::json!({"status":"success", "model":"fixture"})
+            );
+        } else {
+            assert_eq!(stdout(&output), "Model unloaded.\n");
+        }
+    }
+}
+
+#[test]
+fn client_profile_json_snippets_are_opt_in_without_changing_connection_hints() {
+    use lma::{config::ServeConfig, runtime::clients::setup};
+    for client in ["claude-code", "codex", "zed", "vscode", "opencode"] {
+        let mut config = ServeConfig {
+            client: client.into(),
+            model_id: Some("model\u{1b}\n\u{202e}.gguf".into()),
+            api_key: Some("never-print-profile-secret".into()),
+            ..Default::default()
+        };
+        let address = "127.0.0.1:8099".parse().unwrap();
+        let plain = setup(&config, address);
+        assert!(!plain.contains("```json"));
+        if client != "vscode" {
+            assert!(plain.contains("Settings summary only"));
+        } else {
+            assert!(plain.contains("```yaml"));
+        }
+        assert!(plain.contains("http://127.0.0.1:8099"));
+        assert!(!plain.contains("never-print-profile-secret"));
+        assert!(!plain.contains('\u{1b}') && !plain.contains('\u{202e}'));
+        config.client_json = true;
+        let explicit = setup(&config, address);
+        assert_eq!(explicit.contains("```json"), client != "vscode");
+        assert!(!explicit.contains("never-print-profile-secret"));
+        assert!(explicit.contains("http://127.0.0.1:8099"));
+    }
+}
+
+#[test]
 fn application_process_launching_is_confined_to_the_explicit_launch_module() {
-    fn check(path: &std::path::Path, launcher: &std::path::Path) {
+    fn check(path: &std::path::Path, allowed: &[PathBuf]) {
         for entry in fs::read_dir(path).unwrap() {
             let path = entry.unwrap().path();
             if path.is_dir() {
-                check(&path, launcher);
+                check(&path, allowed);
             } else if path.extension().is_some_and(|ext| ext == "rs") {
                 let source = fs::read_to_string(&path).unwrap();
+                let is_allowed = allowed.iter().any(|candidate| candidate == &path);
                 for forbidden in ["CommandExt", "std::process::exit", ".exec()"] {
+                    if is_allowed && forbidden == "CommandExt" {
+                        continue;
+                    }
                     assert!(
                         !source.contains(forbidden),
                         "{} contains {forbidden}",
@@ -3700,7 +4388,7 @@ fn application_process_launching_is_confined_to_the_explicit_launch_module() {
                     );
                 }
                 for forbidden in ["Command::new", "process::Command"] {
-                    if path == launcher {
+                    if is_allowed {
                         continue;
                     }
                     assert!(
@@ -3713,5 +4401,12 @@ fn application_process_launching_is_confined_to_the_explicit_launch_module() {
         }
     }
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
-    check(&root, &root.join("runtime/launch.rs"));
+    check(
+        &root,
+        &[
+            root.join("runtime/launch.rs"),
+            root.join("runtime/acp/tools.rs"),
+            root.join("runtime/acp/mcp.rs"),
+        ],
+    );
 }

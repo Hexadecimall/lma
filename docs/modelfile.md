@@ -36,7 +36,8 @@ Long commands and flags are NSS-only: `lma nss create` retains legacy shortcuts
 such as `-f` and `-od`; NSS `--ollama-dir DIR` / `-od DIR` selects the store.
 
 A dry run parses and validates the file, resolves `FROM`, merges inherited
-metadata, and prints JSON with the resolved weights/projector and definition.
+metadata, and prints a human-readable preview of the resolved weights/projector
+and definition. Add root `-j` or NSS `--json` for the existing JSON preview schema.
 It performs metadata/header reads, but no registry writes, downloads, weight
 loading, inference, or client execution. Real creation atomically publishes the
 alias and definition in `~/.lma/models/.registry-v1.json`. Names normalize to a tag

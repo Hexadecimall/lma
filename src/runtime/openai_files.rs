@@ -199,6 +199,7 @@ impl FileStore {
 
     /// Read for a bounded consumer, e.g. a Batch input parser. Refuses files above
     /// `max_bytes` before allocating; the absolute 512 MiB ceiling always applies.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) async fn read(&self, id: &str, max_bytes: u64) -> Result<Vec<u8>, ApiError> {
         let (metadata, file) = self.open_content(id).await?;
         if metadata.bytes > max_bytes.min(self.max_file) {
@@ -218,6 +219,7 @@ impl FileStore {
     /// Publish bounded in-memory output (e.g. Batch output/error JSONL). Does not
     /// clone the slice. Generated output purposes are accepted only by this core
     /// method, never by multipart uploads. Use streaming upload for large input.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) async fn store_bytes(
         &self,
         filename: &str,

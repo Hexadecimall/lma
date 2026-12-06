@@ -713,8 +713,14 @@ ggml_tensor * llama_expert_cache::build(ggml_context * ctx, int il, ggml_tensor 
     }
     // Keep normalization in the preceding GPU split and previous tile reads
     // complete before overwriting any compact expert weights.
-    auto * original = routing_ready
-        ? ggml_map_custom2(ctx, ids, routing_ready, impl::layer::prep_after_routing, 1, &l)
+    // The second input is only an ordering edge. Copy one block to the CPU,
+    // not the entire routing/tile output; its producer still has to complete
+    // before admission can overwrite slots read by the preceding GPU tile.
+    auto * ready = routing_ready && ggml_nelements(routing_ready) > 0
+        ? ggml_view_1d(ctx, routing_ready, ggml_blck_size(routing_ready->type), 0)
+        : routing_ready;
+    auto * original = ready
+        ? ggml_map_custom2(ctx, ids, ready, impl::layer::prep_after_routing, 1, &l)
         : ggml_map_custom1(ctx, ids, impl::layer::prep, 1, &l);
     slots = ggml_map_custom1(ctx, original, impl::layer::remap, 1, &l);
     ggml_format_name(original, "expert_cache_prep-%d", il);

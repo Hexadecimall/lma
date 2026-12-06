@@ -23,11 +23,28 @@ proof of faster conversational inference.
 
 ## Current improvements
 
+- Ordinary-attention text sessions can verify prompt/history token predictions
+  in one native batch. Every returned token is still selected by the target
+  model and existing sampler; guessed tokens are never replayed as answers.
+  See the verified prompt-lookup measurements below.
+
+- Cancellation-heavy edit prediction no longer automatically discards completed
+  text prefill. With prompt caching enabled, ordinary-attention models checkpoint
+  only successfully completed native batches. Cleanup retains that verified
+  prefix and removes unfinished output, with exact native position checks.
+  The next request still matches token IDs and refreshes its final prompt token.
+  Failed decodes mark memory unsafe before the native call and require a full
+  clear; unsupported truncation, images, recurrent/hybrid state and nonresident
+  prefixes do not enter this reuse path. This is device-independent KV bookkeeping:
+  GPU model/KV placement is preserved, not replaced with a CPU inference path.
+
 - Text-only requests reuse the **longest common token prefix (LCP)** in KV,
-  including changed suffixes and shortened prompts. The final prompt token is
-  evaluated again when
-  needed to refresh logits. Native residency and suffix-removal checks still gate
-  reuse; images and recurrent/hybrid models do not enter this rollback path.
+  including changed suffixes and shortened prompts. A follow-up can also reuse
+  the evaluated portion of the previous completed answer, but only where it
+  exactly matches the new token IDs. Never reuse the unevaluated final sample,
+  rejected drafts, or unfinished output. The final prompt token is evaluated
+  again to refresh logits. Native residency and suffix-removal checks still
+  gate reuse; images and recurrent/hybrid models do not enter this rollback path.
 - Equivalent installed selectors resolve to a stable resident identity before a
   switch. Matching weights, projector, store, and configuration keep the existing
   worker/router/cache. The exact resident public name retains its fast path without
@@ -41,6 +58,15 @@ proof of faster conversational inference.
   logits, avoiding a per-token candidate-array copy. Strict comparisons preserve
   native greedy tie/NaN behavior, and the sampler accepts the selection exactly
   once. Grammar-constrained and non-greedy requests retain the sampler path.
+  On ARM64 with NEON, the scan uses independent vector reductions while
+  preserving the native first-maximum rule. An M5 microbenchmark of the same
+  152,064-logit rows measured 432 µs for the old scan and 20.5 µs for the new
+  scan. This is CPU selection time only, not model decode throughput.
+  On Qwen2.5-Coder 7B Base with Metal and speculative decoding disabled,
+  release before/after/before decode rates stayed around 20 tokens/s.
+  All paired output hashes and token counts matched.
+- Generation reuses the detokenized byte buffer across tokens rather than
+  allocating a new buffer each step.
 - For ordinary attention, reset first attempts **logical KV invalidation** and
   verifies native state is empty; failed/unsupported removal or recurrent/hybrid
   state uses the full-clear fallback. Clean state skips redundant clearing.
@@ -144,8 +170,9 @@ identities only after completion; CPU routing and synchronization remain.
 
 The native test suite, including shared readback reuse/offset coverage, passes
 **26/26**. This does not resolve the documented 2 GiB fusion-normalized real-model
-logit mismatch. The n-gram candidate-history helper is currently a **test-only
-prototype**, not integrated speculative decoding or a delivered speedup.
+logit mismatch. At the time of those measurements, the n-gram helper was a
+test-only prototype. The later verified integration below is separate from
+expert-cache routing and does not resolve its documented limitations.
 
 ## 0.3.2 replacement-baseline check — 2026-11-01
 
@@ -178,6 +205,172 @@ the user's existing Ollama service was neither reconfigured nor stopped. No
 weights were downloaded/copied. Scripts, native logs and JSON reports are local
 untracked artifacts under `target/ollama-baseline-032/` and
 `target/ollama-baseline-032-reverse/`.
+
+## Completed-answer KV reuse
+
+An isolated release A/B on Apple M5 used identical Qwen2.5-Coder 7B Base GGUF
+weights, 29/29 Metal-offloaded layers, context 4096, batch 512, micro-batch 128,
+F16 KV, flash attention auto, and greedy sampling. Three raw coding prompts
+of 1,559 tokens each generated 256 tokens. Each follow-up appended that answer
+and a short new instruction, then generated 64 tokens. The processes used
+separate loopback ports, ran sequentially, and did not touch the resident server.
+
+| Client-observed median | Prompt-only reuse | Completed-answer reuse |
+| --- | ---: | ---: |
+| Follow-up time to first text | 685 ms | 127 ms |
+| Follow-up total time | 1.98 s | 1.42 s |
+| Fresh prompt time to first text | 3.66 s | 3.68 s |
+| Fresh prompt decode rate | 44.9 tokens/s | 44.2 tokens/s |
+
+All six pairs matched output hashes and prompt/completion token counts.
+The follow-up gain comes from skipping repeated prefill, not from faster
+decoding or different sampling. These are dense-model loopback measurements,
+not T3 transport timings or evidence of FreeToken or MoE throughput parity.
+
+## 0.3.5 Zeta/edit-prediction cancellation path
+
+The previous cancellation cleanup reset all generation KV, even when a complete
+prompt—or several complete prefill batches—had already been evaluated. A client
+that repeatedly cancels and resubmits related edit prompts could therefore repay
+most of its prefill cost. The checkpointed cleanup above preserves only native
+state proven safe for the next token-prefix match; generated answers are never
+replayed or trusted as cache entries.
+
+Focused native regressions passed using a **155,328-byte random, untrained Llama
+fixture** on both CPU and Apple M5 Metal. They compare exact greedy text/usage with
+clean prefill, cancel after two completed 32-token batches, verify the retained
+64-token native range, remove an unfinished output suffix, and repeat cleanup.
+The existing full native prefix/reset/greedy regression also passed on this
+fixture. Model-free tests cover disabled caching, empty/nonresident/SWA prefixes,
+recurrent/hybrid state, failed decode trust and inexact/failed suffix removal.
+
+Generate the fixture only at a new path in an existing directory:
+
+```sh
+python3 -B tests/tiny_llama_fixture.py NEW_FIXTURE.gguf
+LMA_TEST_TEXT_GGUF=NEW_FIXTURE.gguf LMA_TEST_TEXT_GPU_LAYERS=999 \
+  cargo test --offline --locked --no-default-features --lib \
+  real_native_cancelled_prefill_and_output_preserve_verified_checkpoint \
+  -- --ignored --test-threads=1 --nocapture
+```
+
+The pinned wrapper enables Metal on Apple Silicon even without the root `metal`
+feature; verify native offload and KV-buffer logs rather than inferring placement
+from flags. CPU correctness can be checked with `LMA_TEST_TEXT_GPU_LAYERS=0`.
+The synthetic fixture is **not** evidence of Zeta quality, production-model speed,
+or 2–3× Ollama throughput. Kernel compilation/warmup makes its diagnostic timings
+unsuitable for a performance claim. No second large model or user-server restart
+is needed for this regression.
+
+### Resident-only OpenAI cancellation benchmark
+
+`tests/benchmark_edits.py` targets `/v1/completions`, preserving exact UTF-8 edit/FIM
+prompt files without templates or marker rewriting. Its default is a network-free,
+human-readable plan; `--run` performs real generation. It never loads/unloads a
+model, starts a process, sends context overrides or changes keep-alive. Exact
+model identity and context must already match `/api/ps` (available with `all` or
+`ollama`; use `all` to expose both inventory and OpenAI generation). Ports and
+model names below are examples—use your actual resident host:
+
+```sh
+python3 -B tests/benchmark_edits.py \
+  --base-url http://127.0.0.1:11438 --model Zeta2.1:8B --context 4096 \
+  --prompt-file BASE_PROMPT --next-prompt-file NEXT_PROMPT --runs 3
+# Add --run to measure; --output NEW_REPORT.json writes exclusively.
+# --json explicitly selects JSON stdout; no prompts/output text/keys are saved.
+```
+
+Each pair compares a fully consumed base completion followed by the target against
+closing the base SSE connection after its first visible text delta and immediately
+requesting that same target. Conditions alternate order between repetitions.
+Priming is excluded from target medians; TTFT and total latency are distinct.
+Hashes, usage and finish reasons must match before descriptive ratios are shown.
+A disconnect is not proof of native cancellation: short output may already have
+finished. These are warm repeated workloads, not isolated/cold KV measurements.
+Busy/errors abort without unbounded retry; no model-load permission is implied.
+The benchmark has model-free timing, framing, privacy and lifecycle tests.
+
+For the user's fresh 1,288-token Zeta request, the reported baseline is roughly
+2.2 seconds of prompt processing plus 1.4–1.5 seconds of generation. That report
+has not yet been reproduced with the exact Zed payload by this change. Read-only
+inspection confirmed the resident 0.3.3 host uses Zeta's dense Llama architecture,
+33/33 Metal-offloaded layers, context 4096, batch 512, micro-batch 128, flash
+attention enabled and 512 MiB of Metal KV. Therefore neither a missed GPU switch
+nor the checkpoint fix establishes the requested **one-second fresh-prompt
+end-to-end target**. Larger batch tuning was already reported unsuccessful; no
+setting is changed merely to make that claim. The running user host is not
+restarted by tests/builds, and its old binary does not receive source changes
+until a deliberate restart.
+
+A production Zeta before/after measurement with the representative request, an
+explicit output budget, and a matched-GGUF Ollama comparison remain necessary.
+That checkpoint change alone does not establish the 2–3× goal or fix
+expert-cache transfer costs. The subsequent prompt-lookup integration is
+measured separately below.
+
+## Verified prompt-lookup decoding — 2026-11-08
+
+The decoder now proposes up to seven tokens from bounded, in-memory prompt and
+generation history. It evaluates the selected token and the proposed suffix in
+one native batch, then runs the existing sampler against each causal logit row
+in order. Only a token selected by that sampler can be returned. A mismatch
+removes the unverified suffix before evaluating the correction. Failed native
+rollback replays the verified prefix and disables prediction for that session.
+Two early misses temporarily back off to ordinary single-token decoding.
+Verification is bounded to one physical batch, including the already-selected
+token. Physical batches smaller than three tokens use the ordinary path.
+
+History is limited to 32,768 tokens and is not persisted. Candidate lookup does
+not cross record boundaries. Native prefix reuse must be enabled; images,
+recurrent/hybrid models, non-causal attention, grammar constraints, diagnostic
+logprobs, experimental expert caching, and single-token physical batches retain
+the ordinary path. Set `LMA_DISABLE_SPECULATION=1` before starting the host to compare
+against the ordinary decoder. Temperature, sampling order, output budgets, stop
+strings, and editable regions are preserved.
+
+An Apple M5 release comparison used the same full-feature binary with prediction
+disabled and enabled: Zeta2.1 8B Q4_K_M weights, context 4096, batch/micro-batch
+512/128, four CPU threads, all GPU layers, Flash Attention, F16 KV, temperature
+0.2, and seed 42. Prefixes were primed; loading was excluded. These are short,
+warm-prefix HTTP workloads, not cold-model or general throughput guarantees.
+Baseline and optimized raw text hashes, usage, and finish reasons matched in
+all 16 paired requests across temperatures 0 and 0.2.
+
+| Workload | Baseline first generation | Optimized first generation | Optimized repetition |
+| --- | ---: | ---: | ---: |
+| Marked C++ edit, 40 output tokens | 1.60 s | 1.07 s | 0.50 s |
+| Rust edit, 55 output tokens | 2.20 s | 0.66 s | 0.51 s |
+| New function, 96 output tokens | 3.84 s | 2.93 s | 0.74 s |
+| Short completion, 29 output tokens | 1.16 s | 0.79 s | 0.35 s |
+
+A separate changed-prompt test retained a 512-token budget and three editable
+regions. Its 157-token response had matching raw text, usage, and finish reasons
+across all conditions. Median target completion time over two repetitions fell
+from 6.37 s to 2.21 s after a completed prime, and from 6.42 s to 2.25 s after a
+client-disconnected prime. Initial visible text remained approximately 0.16 s
+and 0.20–0.21 s respectively; the improvement is generation completion time.
+Priming and loading are excluded, and the workload reuses warm history.
+
+Repetition can reuse history as prediction hints, but still runs native
+verification. New text with few useful matches benefits less. Batching can
+change floating-point rounding; equality on these cases is not a promise of
+bitwise equivalence for every model, backend, or seed.
+
+The opt-in native regression compares exact token IDs and text/usage at
+temperatures 0, 0.2, and 0.8, including deliberately wrong predictions, output
+limits, stop strings, diagnostic fallback, and cancellation recovery. Use a
+locally installed test model or the untrained fixture documented above; the
+fixture checks correctness and native-call reduction, not language quality or
+production speed.
+
+For changed-prompt/cancellation measurements with unchanged multi-region scope:
+
+```sh
+python3 tests/benchmark_edits.py --model "$LMA_MODEL" --context 4096 \
+  --prompt-file tests/fixtures/edit-base.fim \
+  --next-prompt-file tests/fixtures/edit-next.fim \
+  --max-tokens 512 --runs 3 --run
+```
 
 ## Reproducible HTTP comparison
 
@@ -457,7 +650,9 @@ speed parity is established.
 
 [FlashML FreeToken](https://github.com/FlashML-org/FreeToken) documents an
 NVIDIA-oriented oversized-MoE runtime with expert caching, CPU/GPU co-execution,
-semantic-anchor checkpoints and its own FTW format. lma currently uses
+semantic-anchor checkpoints and its own FTW format. For Apple Silicon the
+comparison target is [FreeToken-metal](https://github.com/FlashML-org/FreeToken-metal).
+lma currently uses
 GGUF/llama.cpp, including Metal on Apple Silicon. Whole-model CPU mmap fallback
 is **not expert caching**. The separate compact GPU/CPU expert-slot cache is
 implemented, with bounded GPU SILU prefill through 16 local tokens and CPU/mmap
@@ -527,3 +722,144 @@ SWA prefixes, plus controlled phase/throughput measurements, remain necessary.
 Batch, KV and thread tuning should follow those measurements—not larger
 allocations or changed sampling defaults chosen solely to improve a benchmark
 number.
+
+## 0.3.6 Apple M5 Metal decode & lossless speculation optimizations
+
+On Apple M5 (`MTLGPUFamilyApple10` / `MTLGPUFamilyMetal4`, 10 GPU cores, 16 GiB unified memory, macOS Low Power Mode enabled on AC power), per-op GPU profiling showed single-token decode on dense 7B–8B `Q4_K`/`Q6_K` models is ~98% GPU-bound and ~95% `MUL_MAT`, with single-token `Q4_K` matvec already at 98–99% of raw `uint4` memory load bandwidth, while multi-token verification batches (`n=2` and `n=9..16`) suffered steep stalls (`n=2` ran `mul_mv` twice; `n=9..16` fell back to `RT=2` `simdgroup_float8x8` generic dequantization).
+
+### Changes implemented
+- **Metal graph concurrency & residual fusion** (`ggml-metal-common.*`, `ggml-metal-fusion.cpp`, `ggml-metal-device.*`, `ggml-metal-ops.cpp`):
+  - Fixed off-by-one half-open memory-range overlap (`mr.p1 > cmp.p0` instead of `>=`) to stop false GPU barriers between adjacent non-overlapping tensors (e.g., `ROPE Qcur`/`Kcur`).
+  - Enabled `MUL_MAT + ADD` residual fusion for `Q4_K`/`Q6_K` at `n=1`, `n=2`, and `n=9..16`.
+- **New Metal kernels** (`kernels/mul_mv.metal`, `kernels/mul_mv_mma.metal`, `kernels/mul_mm.metal`):
+  - Coalesced `Q6_K` single-token matvec (`packed_uchar4` alignment-safe loads, hoisted `-32*sumy`) plus fused residual-add variants for `Q4_K`/`Q6_K`.
+  - Coalesced 2-vector (`n=2`) `Q4_K`/`Q6_K` kernels (`kernel_mul_mv_*_n2[_add]`) reading weights once per pair of tokens.
+  - Metal 4 Neural Accelerator small-batch `Q4_K` kernel (`kernel_mul_mm_small_q4_K_f32[_add]`, `32×16, NK=64, NSG=4`, `mpp::tensor_ops::matmul2d` + `cT.load()` fused residual add) for `n=9..16`.
+  - Specialized double-buffered `Q6_K` `RT=2` MMA kernel (`kernel_mul_mv_mma_q6_K_f32<NT, 2>`, `nsg <= 4`, `packed_ushort2` alignment-safe loads).
+- **Lossless speculative decoding** (`src/runtime/speculation.rs`, `src/runtime/inference.rs`):
+  - Added O(1) incremental live token indexing (`begin_record`/`push_live_token`) so repetitions within the current turn are drafted immediately.
+  - Added hierarchical `6-gram → 4-gram` lookup (disambiguating repeated 4-grams without adding noisy 3-gram misses on novel prose).
+  - Raised `MAX_DRAFT_TOKENS` from `7` to `15` (targeting one `n=16` Metal 4 tile), enabled 1-token drafts (`n=2`), and enabled immediate re-drafting after partial-acceptance rejections (`accepted >= 1`) while keeping a 16-token miss cooldown.
+
+### Interleaved A/B measurements (`0.3.5` vs `0.3.6`, Apple M5, Low Power Mode, `max_tokens=128`, `temperature=0`, `seed=42`, 2 alternating rounds)
+
+Every paired run below matched SHA-256 output hashes and exact completion token counts (`128/128`) across both `0.3.5` and `0.3.6` and across `LMA_DISABLE_SPECULATION=1` vs default mode. Because Low Power Mode scales GPU clocks under sustained load, each workload was interleaved `before/after/after/before` on one resident server at a time.
+
+| Model | Mode | Workload | `0.3.5` median (tok/s) | `0.3.6` median (tok/s) | Ratio | Parity |
+| --- | --- | --- | ---: | ---: | ---: | --- |
+| Qwen2.5-Coder-7B-Base (Q4_K/Q6_K, 4.68 GB) | `LMA_DISABLE_SPECULATION=1` (pure `n=1`) | `prose_novel` | 17.51 | 18.12 | 1.03× | Exact |
+| Qwen2.5-Coder-7B-Base | `LMA_DISABLE_SPECULATION=1` (pure `n=1`) | `code_fresh` | 16.46 | 17.08 | 1.04× | Exact |
+| Qwen2.5-Coder-7B-Base | `LMA_DISABLE_SPECULATION=1` (pure `n=1`) | `code_edit` | 17.70 | 17.48 | 0.99× | Exact |
+| Qwen2.5-Coder-7B-Base | `LMA_DISABLE_SPECULATION=1` (pure `n=1`) | `code_edit_repeat` | 17.91 | 18.10 | 1.01× | Exact |
+| Qwen2.5-Coder-7B-Base | Default (speculative) | `prose_novel` | 18.45 | 18.61 | 1.01× | Exact |
+| Qwen2.5-Coder-7B-Base | Default (speculative) | `code_fresh` | 17.99 | 22.39 | **1.25×** | Exact |
+| Qwen2.5-Coder-7B-Base | Default (speculative) | `code_edit` | 50.49 | 70.81 | **1.40×** | Exact |
+| Qwen2.5-Coder-7B-Base | Default (speculative) | `code_edit_repeat` | 46.38 | 108.61 | **2.34×** | Exact |
+| Zeta2.1-8B (`Q4_K_M`, 5.07 GB) | `LMA_DISABLE_SPECULATION=1` (pure `n=1`) | `prose_novel` | 14.13 | 13.99 | 0.99× | Exact |
+| Zeta2.1-8B | `LMA_DISABLE_SPECULATION=1` (pure `n=1`) | `code_fresh` | 14.61 | 14.22 | 0.97× | Exact |
+| Zeta2.1-8B | `LMA_DISABLE_SPECULATION=1` (pure `n=1`) | `code_edit` | 13.82 | 14.23 | 1.03× | Exact |
+| Zeta2.1-8B | `LMA_DISABLE_SPECULATION=1` (pure `n=1`) | `code_edit_repeat` | 13.83 | 13.82 | 1.00× | Exact |
+| Zeta2.1-8B | Default (speculative) | `prose_novel` | 13.64 | 12.98 | 0.95× | Exact |
+| Zeta2.1-8B | Default (speculative) | `code_fresh` | 13.40 | 15.29 | **1.14×** | Exact |
+| Zeta2.1-8B | Default (speculative) | `code_edit` | 30.59 | 63.12 | **2.06×** | Exact |
+| Zeta2.1-8B | Default (speculative) | `code_edit_repeat` | 31.26 | 79.29 | **2.54×** | Exact |
+
+### Verification
+- Batched Metal parity harness (`n ∈ {1, 2, 3, 4, 5, 6, 8, 9, 12, 15, 16}` vs sequential `n=1`): **100% top-1 token match** on both Qwen2.5-Coder-7B and Zeta2.1-8B (`max_abs_diff <= 0.0636`).
+- Rust release unit tests (`runtime::speculation` + `runtime::inference::tests`): **108/108 passed**.
+- Ignored real native Metal regressions (`tiny_llama_fixture.py`): **2/2 passed** (`real_native_text_cache_reset_and_greedy_parity` and `real_native_cancelled_prefill_and_output_preserve_verified_checkpoint`).
+- Python suites: `tests/test_benchmark_edits.py` (**11/11 passed**) and `tests/acp_stdio.py` against release `lma 0.3.6` (**passed**).
+- Release binary path audit: clean (no user/workspace/external-volume paths embedded).
+
+## 0.3.7 Apple M5 Metal 4 prefill acceleration & macOS symlink fixes
+
+### Additional GPU optimizations
+- **Vectorized bit-exact K-quant dequantization** (`kernels/dequantize.h`):
+  - Replaced scalar byte-by-byte loads in `dequantize_q4_K` and `dequantize_q6_K` with `uchar4` / alignment-safe `packed_uchar4` vector loads and FP32 `fma(float4(...), dl, -ml)` (verified `0.000000` max diff vs upstream at `N=32`). Accelerates `kernel_mul_mm`, `kernel_mul_mm_small`, and MoE `kernel_mul_mm_id`.
+- **Vectorized threadgroup stores in `kernel_mul_mm`** (`kernels/mul_mm.metal`):
+  - Replaced 16 branched scalar stores with 4 vectorized `vec<SA, 4>` stores on the full-chunk fast path (`k_pos + 16 <= K`).
+- **Metal 4 Neural Accelerator medium-batch tiles** (`kernels/mul_mm.metal`, `ggml-metal-common.*`, `ggml-metal-device.cpp`, `ggml-metal-fusion.cpp`):
+  - Added `64×32, NK=64, NSG=4` (`ne11 ∈ [17, 32]`) and `64×64, NK=64, NSG=4` (`ne11 ∈ [33, 64]`) Metal 4 `mpp::tensor_ops::matmul2d` kernels with fused `MUL_MAT + ADD` residual add across `Q4_K`, `Q6_K`, `Q5_K`, `Q8_0`, and `Q4_0`, eliminating the `NRB=128` tile waste on short/medium prompts and prefill remainder chunks.
+
+### Bug fixes
+- **macOS `/var`/`/tmp`/`/etc` root symlink handling**:
+  - `src/import/tensors.rs` (`open_regular`): steps through `/private` with `O_NOFOLLOW | O_DIRECTORY` for absolute macOS paths under `/var`, `/tmp`, or `/etc`, fixing `ENOTDIR` failures on HF/safetensors imports without weakening symlink race protection.
+  - `src/fetch/store.rs` (`same_location`): falls back to canonicalizing the existing parent directory when a leaf artifact was removed during an interrupted install, fixing false alias-conflict errors on resume.
+  - Resolved remaining macOS path canonicalization and ACP allowlist test issues in `src/fetch/store.rs`, `src/runtime/hosting.rs`, and `tests/cli.rs`, plus the dead-code warning in `src/runtime/openai_files.rs`.
+
+### Interleaved A/B measurements (`0.3.5` vs `0.3.7`, Apple M5, `temperature=0`, `seed=42`, 2 alternating rounds)
+
+All runs below matched SHA-256 output hashes and exact token counts (`100%` parity):
+
+| Model | Metric | Workload | `0.3.5` median | `0.3.7` median | Speedup | Parity |
+| --- | --- | --- | ---: | ---: | ---: | --- |
+| Qwen2.5-Coder-7B-Base | TTFT (lower better) | `ttft_32` (26p) | 148.5 ms | 85.1 ms | **1.74×** | Exact |
+| Qwen2.5-Coder-7B-Base | TTFT (lower better) | `ttft_1024` (1727p) | 2755.5 ms | 2713.0 ms | 1.02× | Exact |
+| Qwen2.5-Coder-7B-Base | Decode (higher better) | `prose_novel` | 23.36 tok/s | 23.97 tok/s | 1.03× | Exact |
+| Qwen2.5-Coder-7B-Base | Decode (higher better) | `code_fresh` | 23.58 tok/s | 30.10 tok/s | **1.28×** | Exact |
+| Qwen2.5-Coder-7B-Base | Decode (higher better) | `code_edit` | 83.40 tok/s | 99.74 tok/s | **1.20×** | Exact |
+| Qwen2.5-Coder-7B-Base | Decode (higher better) | `code_edit_repeat` | 72.12 tok/s | 164.42 tok/s | **2.28×** | Exact |
+| Zeta2.1-8B (`Q4_K_M`) | TTFT (lower better) | `ttft_32` (27p) | 157.4 ms | 89.3 ms | **1.76×** | Exact |
+| Zeta2.1-8B (`Q4_K_M`) | TTFT (lower better) | `ttft_64` (158p = 128+30) | 349.4 ms | 282.2 ms | **1.24×** | Exact |
+| Zeta2.1-8B (`Q4_K_M`) | TTFT (lower better) | `ttft_320` (559p) | 934.0 ms | 904.1 ms | 1.03× | Exact |
+| Zeta2.1-8B (`Q4_K_M`) | Decode (higher better) | `prose_novel` | 23.36 tok/s | 23.24 tok/s | 0.99× | Exact |
+| Zeta2.1-8B (`Q4_K_M`) | Decode (higher better) | `code_fresh` | 23.61 tok/s | 27.72 tok/s | **1.17×** | Exact |
+| Zeta2.1-8B (`Q4_K_M`) | Decode (higher better) | `code_edit` | 60.84 tok/s | 125.71 tok/s | **2.07×** | Exact |
+| Zeta2.1-8B (`Q4_K_M`) | Decode (higher better) | `code_edit_repeat` | 64.98 tok/s | 155.46 tok/s | **2.39×** | Exact |
+
+### Full validation (`0.3.7`)
+- Rust release library suite (`cargo test --release --lib`): **743/743 passed** (`0 failed`).
+- Rust release CLI integration suite (`cargo test --release --test cli`): **73/73 passed** (`0 failed`).
+- Real native Metal regressions (`tiny_llama_fixture.py`): **2/2 passed**.
+- Python suites: `tests/test_benchmark_edits.py` (**11/11 passed**) and `tests/acp_stdio.py` against release `lma 0.3.7` (**passed**).
+- Release binary audit: **zero** private paths, **zero** compiler warnings in `lma`, ad-hoc signed (`Identifier=lma`).
+
+## 0.3.8 Universal Metal 4 quant coverage, adaptive 63-token speculation, CLI/TUI polish & SSE webapp overhaul
+
+### GPU & speculative inference upgrades
+- **Universal Metal 4 Neural Accelerator quant coverage (`13` GGUF formats)**:
+  - Extended `small16` (`32×16, NK=64, NSG=4`, `n ∈ [9, 16]`), `med32` (`64×32, NK=64`, `n ∈ [17, 32]`), and `med64` (`64×64, NK=64`, `n ∈ [33, 64]`) + fused `MUL_MAT + ADD` kernels across **13 GGUF quantization formats**: `Q4_K`, `Q6_K` (`med32`/`med64`; keeps specialized `RT=2` MMA for `n=9..16`), `Q5_K`, `Q3_K`, `Q2_K`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `IQ4_NL`, `IQ4_XS`, and `MXFP4`.
+  - Vectorized bit-exact FP32 dequantization in `kernels/dequantize.h` for `Q4_K`, `Q6_K`, `Q5_K`, `Q4_0` (`packed_uchar4`), and `Q4_1` (`uchar4`).
+- **Adaptive lossless 63-token speculative window (`src/runtime/speculation.rs`, `src/runtime/inference.rs`)**:
+  - Raised `MAX_DRAFT_TOKENS` from `15` to **`63`** (aligned to the `82 ms` `n=32` and `113 ms` `n=64` Metal 4 batched matmul tiles).
+  - Starts at `15.min(max_draft)` so unmatchable/novel prose pays zero extra verification cost, ramps `15 → 31 → 63` on confirmed acceptance streaks (`draft_index == draft.len()` with `draft.len() >= 12`), holds `>= 31` on `accepted >= 12`, and snaps back to `15` on `< 4` accepted or miss.
+- **Hardware physics boundary (pure `n=1` decode)**:
+  - On Apple M5's ~128 GB/s unified memory bus, a 4.4–4.7 GiB dense `Q4_K`/`Q6_K` model has a ~27–29 tok/s theoretical single-token DRAM bandwidth ceiling (~24 tok/s under Low Power Mode). Pure unspeculated `n=1` prose remains at that hardware ceiling; gains above 1× come strictly from exact lossless batched verification and faster short/medium prompt prefill.
+
+### Interleaved A/B measurements (`0.3.5` vs `0.3.8`, Apple M5, `temperature=0`, `seed=42`)
+
+All runs below matched SHA-256 output hashes and exact token counts (`100%` parity):
+
+| Model | Metric | Workload | `0.3.5` median | `0.3.8` median | Speedup vs `0.3.5` | vs `n=1` | Parity |
+| --- | --- | --- | ---: | ---: | ---: | ---: | --- |
+| Qwen2.5-Coder-7B-Base | TTFT (lower better) | `ttft_32` (26p) | 153.8 ms | 84.0 ms | **1.83×** | — | Exact |
+| Qwen2.5-Coder-7B-Base | Decode (higher better) | `prose_novel` | 24.15 tok/s | 24.34 tok/s | 1.01× | 1.01× | Exact |
+| Qwen2.5-Coder-7B-Base | Decode (higher better) | `code_fresh` | 24.12 tok/s | 29.58 tok/s | **1.23×** | 1.23× | Exact |
+| Qwen2.5-Coder-7B-Base | Decode (higher better) | `code_edit` | 84.70 tok/s | 92.89 tok/s | **1.10×** | 3.85× | Exact |
+| Qwen2.5-Coder-7B-Base | Decode (higher better) | `code_edit_repeat` | 72.03 tok/s | 272.86 tok/s | **3.79×** | **11.3×** | Exact |
+| Zeta2.1-8B (`Q4_K_M`) | TTFT (lower better) | `ttft_32` (27p) | 158.4 ms | 101.4 ms (89 ms idle) | **1.56×** | — | Exact |
+| Zeta2.1-8B (`Q4_K_M`) | TTFT (lower better) | `ttft_64` (158p) | 352.3 ms | 287.4 ms | **1.23×** | — | Exact |
+| Zeta2.1-8B (`Q4_K_M`) | Decode (higher better) | `prose_novel` | 23.18 tok/s | 22.27 tok/s (23.5 idle) | 0.96× | 1.00× | Exact |
+| Zeta2.1-8B (`Q4_K_M`) | Decode (higher better) | `code_fresh` | 23.19 tok/s | 26.28 tok/s | **1.13×** | 1.13× | Exact |
+| Zeta2.1-8B (`Q4_K_M`) | Decode (higher better) | `code_edit` | 60.75 tok/s | 113.69 tok/s | **1.87×** | 4.90× | Exact |
+| Zeta2.1-8B (`Q4_K_M`) | Decode (higher better) | `code_edit_repeat` | 64.28 tok/s | 239.06 tok/s (peak 275.1) | **3.72×** | **11.8×** | Exact |
+
+### CLI, TUI & embedded browser webapp overhaul
+- **CLI (`src/runtime/list.rs`)**: Expanded `NAME` column budget (`available / 2`) so installed model names no longer truncate prematurely on 80-col terminals; compacted `$HOME` paths to `~` in terminal tables (JSON & piped output unchanged).
+- **TUI (`src/tui/`)**: Rounded borders, cleaner `λ lma` header, animated Braille spinner while generating, closing bottom borders on fenced code blocks, dimmed italic `<think>...</think>` blocks, model sizes in picker, `/clear` + `/exit` + `/temp` aliases, and elapsed time + `tok/s` in usage lines.
+- **Embedded Browser Webapp (`src/runtime/ui/{index.html, chat.js, style.css}`)**:
+  - Real SSE streaming (`stream: true`, `stream_options: { include_usage: true }`) with live smooth `requestAnimationFrame` rendering, smart auto-scroll, live `elapsed` + `tok/s` indicator, `TTFT` + `tok/s` reply stats, and partial-response preservation on mid-stream Stop (with transparent JSON fallback and desktop IPC preserved).
+  - Raised default `max_tokens` from `128` to **`2048`**.
+  - `Enter` sends (`Shift+Enter` newline), plus `⌘K`/`Ctrl+K` (new chat), `Esc` (stop), clipboard image paste, and drag-and-drop image attachments.
+  - Multi-model browser selector (`#web-model-select`) when `/v1/models` advertises multiple models.
+  - Collapsible `<think>...</think>` reasoning blocks, italic/strikethrough/hr Markdown, and zero-dependency safe-DOM syntax highlighting (strict CSP, zero `innerHTML`, zero browser storage).
+  - Full visual redesign with obsidian dark mode and one-click daylight light theme toggle (`#theme-toggle`).
+
+### Full validation (`0.3.8`)
+- Rust release library suite (`cargo test --release --lib`): **743/743 passed** (`0 failed`).
+- Rust release CLI integration suite (`cargo test --release --test cli`): **73/73 passed** (`0 failed`).
+- Real native Metal regressions: **2/2 passed** on `tiny_llama_fixture.py` (KV cache + cancellation checkpoint), **1/1 passed** on CPU speculative parity, and **1/1 passed** (`real_native_speculative_tokens_match_reference_and_recover`, temperatures `0.0 / 0.2 / 0.8`) on real **Qwen2.5-Coder-7B (`Q4_K`/`Q6_K`) on Apple M5 Metal 4**.
+- Embedded webapp test suite (`node --test tests/chat_ui.mjs`): **69/69 passed** (`0 failed`, zero unsafe DOM/persistence violations).
+- Live end-to-end smoke test on Qwen2.5-Coder-7B (ephemeral port): verified `/`, `/chat.js`, `/style.css` assets, strict CSP headers, and live SSE `text/event-stream` streaming (`12` JSON chunks + usage + `[DONE]`).
+- Python suites: `tests/test_benchmark_edits.py` (**11/11 passed**) and `tests/acp_stdio.py` against release `lma 0.3.8` (**passed**).
+- Release binary audit: **zero** private paths, **zero** compiler warnings in `lma`, ad-hoc signed (`Identifier=lma`).

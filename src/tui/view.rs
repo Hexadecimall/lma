@@ -7,9 +7,11 @@ use ratatui::{
     Frame,
     layout::{Constraint, Layout},
     style::{Color, Modifier, Style},
-    text::Line,
-    widgets::{Block, Borders, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState},
+    text::{Line, Span},
+    widgets::{Block, BorderType, Borders, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState},
 };
+
+const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 fn add(lines: &mut Vec<Line<'static>>, text: &str, width: u16, style: Style) {
     let safe = sanitize(text);
@@ -33,20 +35,36 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Constraint::Length(3),
     ])
     .split(frame.area());
+    let gpu_label = match app.config.gpu_layers {
+        0 => "CPU".to_owned(),
+        n if n >= 999 => "GPU all".to_owned(),
+        n => format!("GPU {n}"),
+    };
     let header = vec![
+        Line::from(vec![
+            Span::styled(
+                "λ lma",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("  ", Style::default()),
+            Span::styled(
+                app.model.clone(),
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
         Line::styled(
-            "lma / local workspace",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
+            format!(
+                "{} · ctx {} · {} · /help · /logs",
+                if app.raw { "raw" } else { "chat" },
+                app.config.context,
+                gpu_label
+            ),
+            Style::default().fg(Color::DarkGray),
         ),
-        Line::from(format!(
-            "{} · {} · context {} · GPU layers {} requested · /logs for native placement",
-            app.model,
-            if app.raw { "raw" } else { "chat" },
-            app.config.context,
-            app.config.gpu_layers
-        )),
     ];
     frame.render_widget(Paragraph::new(header), areas[0]);
     let history_title = match app.panel {
@@ -119,12 +137,21 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             }
             lines.push(Line::from(""));
         }
-        if app.busy.is_some() {
-            lines.push(Line::styled("You", Style::default().fg(Color::Cyan)));
-            add(&mut lines, &app.editor.text, inner.width, Style::default());
+        if let Some(started) = app.busy {
+            let tick = ((started.elapsed().as_millis() / 80) as usize) % SPINNER.len();
             lines.push(Line::styled(
-                "Assistant · generating…",
-                Style::default().fg(Color::Yellow),
+                "You",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            add(&mut lines, &app.editor.text, inner.width, Style::default());
+            lines.push(Line::from(""));
+            lines.push(Line::styled(
+                format!("{} Assistant · generating…", SPINNER[tick]),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
             ));
             add_reply(&mut lines, &app.partial, inner.width, app.markdown_enabled);
         } else if !app.partial.is_empty() {
@@ -162,6 +189,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
     let composer = Block::default()
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
         .title(format!(
             " {}{} ",
             if app.raw { "Raw prompt" } else { "Message" },
