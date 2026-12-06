@@ -254,9 +254,9 @@ fn inspect_file(file: &mut File, name: &str) -> Result<Tensor> {
             return Err("plain tensor has unexpected metadata or companion tensors".into());
         }
         let ggml_type = match weight.dtype {
-            Dtype::BF16 => ggml::GGML_TYPE_BF16,
-            Dtype::F16 => ggml::GGML_TYPE_F16,
-            Dtype::F32 => ggml::GGML_TYPE_F32,
+            Dtype::BF16 => ggml::GGML_TYPE_BF16 as u32,
+            Dtype::F16 => ggml::GGML_TYPE_F16 as u32,
+            Dtype::F32 => ggml::GGML_TYPE_F32 as u32,
             _ => return Err("plain tensors must be BF16, F16, or F32".into()),
         };
         return Ok(Tensor {
@@ -315,7 +315,7 @@ fn inspect_file(file: &mut File, name: &str) -> Result<Tensor> {
     let shape = vec![*rows, cols];
     Ok(Tensor {
         shape,
-        ggml_type: ggml::GGML_TYPE_NVFP4,
+        ggml_type: ggml::GGML_TYPE_NVFP4 as u32,
         byte_len,
         global_scale: Some(global_scale),
         name: name.into(),
@@ -335,7 +335,7 @@ impl Tensor {
     /// returns Q8_0 size/type; do NOT also emit/apply `global_scale` in that mode.
     pub fn output_info(&self, embedding_q8: bool) -> (u32, u64) {
         if embedding_q8 && matches!(self.layout, Layout::Nvfp4 { .. }) {
-            (ggml::GGML_TYPE_Q8_0, self.q8_byte_len)
+            (ggml::GGML_TYPE_Q8_0 as u32, self.q8_byte_len)
         } else {
             (self.ggml_type, self.byte_len)
         }
@@ -870,7 +870,7 @@ mod tests {
         }
         let mut values = vec![0.0; n];
         unsafe {
-            let traits = ggml::ggml_get_type_traits(kind);
+            let traits = ggml::ggml_get_type_traits(kind as ggml::ggml_type);
             assert!(!traits.is_null());
             ((*traits).to_float.unwrap())(aligned.as_ptr().cast(), values.as_mut_ptr(), n as i64);
         }
@@ -884,7 +884,7 @@ mod tests {
         let (_dir, path) = fixture(&nv_header(rows as u64, cols as u64), &data);
         let tensor = inspect(&path, NAME).unwrap();
         assert_eq!(tensor.shape, [2, 128]);
-        assert_eq!(tensor.output_info(false), (ggml::GGML_TYPE_NVFP4, 144));
+        assert_eq!(tensor.output_info(false), (ggml::GGML_TYPE_NVFP4 as u32, 144));
         assert_eq!(tensor.global_scale, Some(2.75));
         let bytes = write_bytes(&tensor, &path, false);
         let weights_len = rows * cols / 2;
@@ -899,7 +899,7 @@ mod tests {
                 }
             }
         }
-        let decoded = native_dequant(ggml::GGML_TYPE_NVFP4, &bytes, rows * cols);
+        let decoded = native_dequant(ggml::GGML_TYPE_NVFP4 as u32, &bytes, rows * cols);
         let reference = dequantize(
             &data[..weights_len],
             &data[weights_len..data.len() - 4],
@@ -919,14 +919,14 @@ mod tests {
             let data = nv_data(rows, cols, global);
             let (_dir, path) = fixture(&nv_header(rows as u64, cols as u64), &data);
             let tensor = inspect(&path, NAME).unwrap();
-            assert_eq!(tensor.output_info(true), (ggml::GGML_TYPE_Q8_0, 408));
+            assert_eq!(tensor.output_info(true), (ggml::GGML_TYPE_Q8_0 as u32, 408));
             let bytes = write_bytes(&tensor, &path, true);
             let native = native_dequant(
-                ggml::GGML_TYPE_NVFP4,
+                ggml::GGML_TYPE_NVFP4 as u32,
                 &write_bytes(&tensor, &path, false),
                 rows * cols,
             );
-            let decoded = native_dequant(ggml::GGML_TYPE_Q8_0, &bytes, rows * cols);
+            let decoded = native_dequant(ggml::GGML_TYPE_Q8_0 as u32, &bytes, rows * cols);
             for ((block, reference), packed) in decoded
                 .as_chunks::<32>()
                 .0
@@ -954,9 +954,9 @@ mod tests {
     #[test]
     fn plain_types_vectors_and_scalars_copy_bit_for_bit() {
         for (dtype, ty, width) in [
-            ("BF16", ggml::GGML_TYPE_BF16, 2),
-            ("F16", ggml::GGML_TYPE_F16, 2),
-            ("F32", ggml::GGML_TYPE_F32, 4),
+            ("BF16", ggml::GGML_TYPE_BF16 as u32, 2),
+            ("F16", ggml::GGML_TYPE_F16 as u32, 2),
+            ("F32", ggml::GGML_TYPE_F32 as u32, 4),
         ] {
             for shape in [vec![], vec![1], vec![3], vec![2, 3]] {
                 let n = shape.iter().product::<usize>() * width;
@@ -1107,7 +1107,7 @@ mod tests {
         }
         let (_dir, path) = fixture(&nv_header(1, cols as u64), &data);
         let t = inspect(&path, NAME).unwrap();
-        let decoded = native_dequant(ggml::GGML_TYPE_NVFP4, &write_bytes(&t, &path, false), cols);
+        let decoded = native_dequant(ggml::GGML_TYPE_NVFP4 as u32, &write_bytes(&t, &path, false), cols);
         assert_eq!(
             decoded,
             dequantize(&data[..cols / 2], &data[cols / 2..data.len() - 4], 1.0)

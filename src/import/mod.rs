@@ -243,7 +243,7 @@ fn prepare(config: &ImportConfig) -> Result<Prepared, String> {
         let promoted = promote_vector(&tensor, &path)?;
         let (kind, size) = promoted.as_ref().map_or_else(
             || tensor.output_info(embedding),
-            |bytes| (llama_cpp_sys_2::GGML_TYPE_F32, bytes.len() as u64),
+            |bytes| (llama_cpp_sys_2::GGML_TYPE_F32 as u32, bytes.len() as u64),
         );
         specs.push(TensorInfo {
             name: target.clone(),
@@ -263,7 +263,7 @@ fn prepare(config: &ImportConfig) -> Result<Prepared, String> {
             specs.push(TensorInfo {
                 name: scale_name,
                 dimensions: vec![1],
-                kind: llama_cpp_sys_2::GGML_TYPE_F32,
+                kind: llama_cpp_sys_2::GGML_TYPE_F32 as u32,
                 size: 4,
                 offset: 0,
             });
@@ -291,7 +291,7 @@ fn prepare(config: &ImportConfig) -> Result<Prepared, String> {
         specs.push(TensorInfo {
             name,
             dimensions: vec![values.len() as u64],
-            kind: llama_cpp_sys_2::GGML_TYPE_F32,
+            kind: llama_cpp_sys_2::GGML_TYPE_F32 as u32,
             size: bytes.len() as u64,
             offset: 0,
         });
@@ -313,8 +313,8 @@ fn prepare(config: &ImportConfig) -> Result<Prepared, String> {
 }
 
 fn promote_vector(tensor: &tensors::Tensor, path: &Path) -> Result<Option<Vec<u8>>, String> {
-    let bf16 = tensor.ggml_type == llama_cpp_sys_2::GGML_TYPE_BF16;
-    let f16 = tensor.ggml_type == llama_cpp_sys_2::GGML_TYPE_F16;
+    let bf16 = tensor.ggml_type == llama_cpp_sys_2::GGML_TYPE_BF16 as u32;
+    let f16 = tensor.ggml_type == llama_cpp_sys_2::GGML_TYPE_F16 as u32;
     if tensor.shape.len() > 1 || !(bf16 || f16) {
         return Ok(None);
     }

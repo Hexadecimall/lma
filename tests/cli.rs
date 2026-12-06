@@ -161,16 +161,18 @@ def read_terminal(index, master):
         if not chunk:
             break
         results[index].extend(chunk)
-child = subprocess.Popen([binary] + sys.argv[4:], cwd=cwd, env=env,
-    stdin=subprocess.DEVNULL, stdout=streams[0], stderr=streams[1],
-    start_new_session=True, preexec_fn=claim_terminal)
 threads = []
 for index, master in enumerate(masters):
     if master is not None:
-        streams[index].close()
         thread = threading.Thread(target=read_terminal, args=(index, master), daemon=True)
         thread.start()
         threads.append(thread)
+child = subprocess.Popen([binary] + sys.argv[4:], cwd=cwd, env=env,
+    stdin=subprocess.DEVNULL, stdout=streams[0], stderr=streams[1],
+    start_new_session=True, preexec_fn=claim_terminal)
+for index, master in enumerate(masters):
+    if master is not None:
+        streams[index].close()
 try:
     code = child.wait(timeout=15)
 finally:
@@ -1435,7 +1437,7 @@ fn gpu_request_reports_runtime_availability_without_silent_fallback() {
         for expected in [
             "GPU layers requested (1) but no GPU backend is available",
             "--features metal",
-            "--gpu cpu",
+            "-g cpu",
         ] {
             assert!(error.contains(expected), "missing {expected}: {error}");
         }

@@ -182,6 +182,8 @@ jobs:
           if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
             throw 'The x64 MSVC compiler environment is required.'
           }
+          $msvcLink = (Get-Command link.exe -ErrorAction Stop).Source
+          "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$msvcLink" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - uses: dtolnay/rust-toolchain@stable
       - name: Assert native Rust host matches the asset target
         run: |
@@ -191,13 +193,22 @@ jobs:
             echo "Refusing mislabeled asset: rustc host $host != $RELEASE_TARGET" >&2
             exit 1
           fi
-      - name: Build only the standalone CLI
+      - name: Build only the standalone CLI (Unix)
+        if: runner.os != 'Windows'
         env:
           RELEASE_FEATURES: ${{ matrix.features }}
           MACOSX_DEPLOYMENT_TARGET: ${{ runner.os == 'macOS' && '15.0' || '' }}
         run: |
           cargo build --locked --release --jobs 2 --bin lma \
             --no-default-features --features "$RELEASE_FEATURES" --target "$RELEASE_TARGET"
+      - name: Build only the standalone CLI (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          RELEASE_FEATURES: ${{ matrix.features }}
+        run: |
+          cargo build --locked --release --jobs 2 --bin lma `
+            --no-default-features --features "$env:RELEASE_FEATURES" --target "$env:RELEASE_TARGET"
       - name: Stage raw executable and ad-hoc sign macOS before hashing
         run: |
           mkdir -p release-assets

@@ -789,8 +789,9 @@ fn preflight_managed(name: &str) -> Result<(), String> {
                 paths.push(PathBuf::from(root).join("OpenAI/Codex/requirements.toml"));
             }
         } else if let Some(root) = std::env::var_os("ProgramFiles") {
-            paths.push(PathBuf::from(root).join("ClaudeCode/managed-settings.json"));
-            paths.push(PathBuf::from(root).join("ClaudeCode/managed-settings.d"));
+            let root = PathBuf::from(root);
+            paths.push(root.join("ClaudeCode/managed-settings.json"));
+            paths.push(root.join("ClaudeCode/managed-settings.d"));
         }
     }
     for path in paths {
