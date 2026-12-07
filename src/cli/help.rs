@@ -29,6 +29,8 @@ pub(super) fn parse(mut args: Args, syntax: Syntax) -> Result<Action, String> {
                 Command::Acp => ACP,
                 Command::Serve => API,
                 Command::Stop => STOP,
+                Command::Kill => KILL,
+                Command::Restart => RESTART,
                 Command::Launch => LAUNCH,
                 Command::List => LIST,
                 Command::Chat => CHAT,
@@ -47,6 +49,8 @@ pub(super) fn parse(mut args: Args, syntax: Syntax) -> Result<Action, String> {
                 Command::Acp => ACP,
                 Command::Serve => API,
                 Command::Stop => STOP,
+                Command::Kill => KILL,
+                Command::Restart => RESTART,
                 Command::Launch => LAUNCH,
                 Command::List => LIST,
                 Command::Chat => CHAT,
@@ -68,6 +72,8 @@ pub(super) fn parse(mut args: Args, syntax: Syntax) -> Result<Action, String> {
         Command::Acp => ACP,
         Command::Serve => SERVE,
         Command::Stop => STOP,
+        Command::Kill => KILL,
+        Command::Restart => RESTART,
         Command::Launch => LAUNCH,
         Command::List => LIST,
         Command::Chat => CHAT,
@@ -98,6 +104,8 @@ COMMANDS
 ├─ t [OPTIONS] WAV       Whisper transcription / nss transcribe
 ├─ s [NAME]              Serve browser chat and HTTP APIs / nss serve [NAME]
 ├─ sp [-m NAME]          Stop/unload a model  / nss stop
+├─ k [PORT]              Kill running server(s) / nss kill
+├─ r [PORT]              Restart server(s)    / nss restart
 │  ├─ s -p FILE          Select an explicit local GGUF
 │  └─ s -ct PRESET       Print connection settings; -a selects API routes
 ├─ q INPUT [OUTPUT]      Quantize GGUF        / nss quantize
@@ -119,6 +127,8 @@ EXAMPLES
   lma s                       / lma nss serve (idle; models chosen by requests)
   lma s llama3.2              / lma nss serve llama3.2
   lma sp                     / lma nss stop
+  lma k [PORT]               / lma nss kill [--port PORT|--all]
+  lma r [PORT]               / lma nss restart [--port PORT|--all]
   lma s -p model.gguf -ct claude-code
   lma ce my-local -f ./Modelfile -d
   lma f -l -i 50              / lma nss fetch --list --index 50
@@ -260,6 +270,54 @@ OPTIONS
 Requests POST /api/stop from an already running local managed host.
 This unloads inference weights; it does not kill arbitrary OS processes or
 start a server. Use `lma s NAME` or `lma s -p FILE` for hosting.
+";
+
+pub(super) const KILL: &str = "\
+lma k — stop/kill running local lma server process(es).
+
+USAGE
+  lma k [PORT] [OPTIONS]
+  lma nss kill [PORT] [OPTIONS]
+  lma k 11438
+  lma k -a
+
+OPTIONS
+  PORT / -pt PORT       Target server by port (1..65535)
+  -pd PID               Target server by process ID
+  -a                    Kill all running local lma servers
+  -f                    Force kill immediately (SIGKILL / taskkill /F)
+  -j                    JSON result or dry-run preview (default: human-readable)
+  -d                    Dry run; list target server(s) without signaling
+  -h                    Show this help
+  NSS-only long flags: --port, --pid, --all, --force, --dry-run, --help
+
+Without PORT/-pd/-a, targets the server on port 8080 if running, or the sole
+running lma server. Only verified lma serve processes are ever signaled.
+";
+
+pub(super) const RESTART: &str = "\
+lma r — restart running local lma server process(es) with the current binary.
+
+USAGE
+  lma r [PORT] [OPTIONS]
+  lma nss restart [PORT] [OPTIONS]
+  lma r 11438
+  lma r -a
+
+OPTIONS
+  PORT / -pt PORT       Target server by port (1..65535)
+  -pd PID               Target server by process ID
+  -a                    Restart all running local lma servers
+  -f                    Force kill the old server immediately before relaunch
+  -j                    JSON result or dry-run preview (default: human-readable)
+  -d                    Dry run; preview restart targets and arguments
+  -h                    Show this help
+  NSS-only long flags: --port, --pid, --all, --force, --dry-run, --help
+
+Gracefully stops each matched lma server, waits for its port to clear, and
+re-launches the current lma executable detached in the background with the same
+serve flags (logs written to ~/.lma/servers/port-<PORT>.log). CLI API keys are
+never saved to disk; set LMA_API_KEY or restart manually when auth is required.
 ";
 
 pub(super) const SERVE: &str = "\
@@ -767,7 +825,7 @@ pub(super) const NSS: &str = "\
 lma nss — no short syntax.
 
 Use the SAME embedded engine with long command names and flags.
-Use acp, serve/server, stop, launch/lh, list, chat, transcribe, help,
+Use acp, serve/server, stop, kill, restart, launch/lh, list, chat, transcribe, help,
 quantize/quant, fetch, import, create, delete, update, or image/imagen/image-gen/img.
 All legacy long aliases live HERE, not at root.
 Root commands/flags use first letters, then first + last on collisions.
@@ -783,6 +841,8 @@ EXAMPLES
   lma t -m whisper a.wav / lma nss transcribe -m whisper a.wav
   lma s llama3.2        / lma nss serve llama3.2
   lma sp -m llama3.2     / lma nss stop -m llama3.2
+  lma k 11438            / lma nss kill --port 11438
+  lma r 11438            / lma nss restart --port 11438
   lma h s               / lma nss help serve
   lma nss serve --path model.gguf -c 8k --gpu cpu
   lma nss --dry-run serve --model llama3.2

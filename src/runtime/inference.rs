@@ -1203,6 +1203,8 @@ struct DraftSession<'model> {
     max_ctx: usize,
     window: usize,
     ordinary_attention: bool,
+    draft_vocab: i32,
+    target_vocab: i32,
 }
 
 impl<'model> DraftSession<'model> {
@@ -1269,6 +1271,10 @@ impl<'model> DraftSession<'model> {
                 } else {
                     last_token
                 };
+                if tok.0 < 0 || tok.0 >= self.draft_vocab {
+                    self.reset();
+                    return Vec::new();
+                }
                 let want_logits = idx + 1 == target_len;
                 if self.batch.add(tok, idx as i32, &[0], want_logits).is_err() {
                     self.reset();
@@ -1296,6 +1302,9 @@ impl<'model> DraftSession<'model> {
             let Some(next) = greedy_token(self.context.get_logits_ith(-1)) else {
                 break;
             };
+            if next.0 < 0 || next.0 >= self.target_vocab || next.0 >= self.draft_vocab {
+                break;
+            }
             if vocab.is_eog(next) {
                 break;
             }
@@ -1320,23 +1329,46 @@ impl<'model> DraftSession<'model> {
 }
 
 fn validate_draft_compatibility(target: &LlamaModel, draft: &LlamaModel) -> Result<(), String> {
-    if draft.n_vocab() != target.n_vocab() {
+    let target_vocab = target.n_vocab();
+    let draft_vocab = draft.n_vocab();
+    let min_vocab = target_vocab.min(draft_vocab);
+    if min_vocab <= 0 || (draft_vocab - target_vocab).abs() > 4096 {
         return Err(format!(
             "draft model vocabulary size ({}) does not match target model ({}); pair a draft model from the same family",
-            draft.n_vocab(),
-            target.n_vocab(),
+            draft_vocab, target_vocab,
         ));
     }
     let tv = target.vocab();
     let dv = draft.vocab();
-    if dv.eos() != tv.eos() || dv.bos() != tv.bos() {
-        return Err(
-            "draft model special tokens (BOS/EOS) do not match target model; pair a draft model from the same family".into(),
-        );
-    }
-    let limit = target.n_vocab();
-    for id in [0, 1, 10, 42, 100, 500, 1000] {
-        if id < limit {
+    // Same-family models can differ in trailing embedding-matrix padding slots
+    // (e.g. Qwen2.5 0.5B=151936 vs 7B=152064) or default EOS tag (e.g. base
+    // <|endoftext|>=151643 vs chat <|im_end|>=151645). Because the target model
+    // owns EOG stopping and exact verification, only the shared token ID -> piece
+    // mapping needs to match across the vocabulary.
+    let probe_ids = [
+        0,
+        1,
+        10,
+        42,
+        100,
+        500,
+        1000,
+        5000,
+        20_000,
+        50_000,
+        100_000,
+        min_vocab / 4,
+        min_vocab / 2,
+        (min_vocab / 4) * 3,
+        min_vocab.saturating_sub(512),
+        min_vocab - 1,
+        tv.bos().0,
+        tv.eos().0,
+        dv.bos().0,
+        dv.eos().0,
+    ];
+    for id in probe_ids {
+        if id >= 0 && id < min_vocab {
             let tok = LlamaToken(id);
             if dv.token_to_piece(tok, false, None) != tv.token_to_piece(tok, false, None) {
                 return Err(
@@ -1712,6 +1744,8 @@ impl LlamaEngine {
                         max_ctx: draft_ctx_max,
                         window: 6.min(max_d).max(1),
                         ordinary_attention: !draft_model.is_recurrent() && !draft_model.is_hybrid(),
+                        draft_vocab: draft_model.n_vocab(),
+                        target_vocab: loaded.model.n_vocab(),
                     })
                 } else {
                     None

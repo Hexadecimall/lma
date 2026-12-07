@@ -1798,6 +1798,7 @@ dependencies = [
  "hound",
  "http-body-util",
  "image",
+ "libc",
  "llama-cpp-2",
  "llama-cpp-sys-2",
  "multer",

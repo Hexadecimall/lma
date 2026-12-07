@@ -17,6 +17,8 @@ pub enum Job {
     Acp(ServeConfig),
     Serve(ServeConfig),
     Stop(StopConfig),
+    Kill(ServerControlConfig),
+    Restart(ServerControlConfig),
     Quantize(QuantizeConfig),
     Fetch(FetchConfig),
     Image(ImageConfig),
@@ -149,6 +151,14 @@ impl Default for StopConfig {
             api_key: None,
         }
     }
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ServerControlConfig {
+    pub port: Option<u16>,
+    pub pid: Option<u32>,
+    pub all: bool,
+    pub force: bool,
 }
 
 /// HTTP endpoint profiles; `all` enables every adapter family.

@@ -107,6 +107,9 @@ unicode-width = "0.2"
 [target.'cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))'.dependencies]
 rustix = { version = "1", features = ["fs"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [patch.crates-io]
 llama-cpp-2 = { path = "vendor/llama-cpp-2" }
 llama-cpp-sys-2 = { path = "vendor/llama-cpp-sys-2" }

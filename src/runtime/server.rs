@@ -59,17 +59,16 @@ pub async fn run(config: ServeConfig) -> Result<(), String> {
         .await
         .map_err(|error| format!("cannot bind {}:{}: {error}", config.host, config.port))?;
     let address = listener.local_addr().map_err(|error| error.to_string())?;
+    let host_label = config.host.clone();
     let settings = super::clients::setup(&config, address);
     let (app, host) = super::hosting::Host::new(config).await?;
+    let _registration = super::server_ctl::ServerRegistration::register(address, &host_label);
     eprintln!("lma listening on http://{address}");
     eprintln!("{settings}");
     let result = axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            if let Err(error) = tokio::signal::ctrl_c().await {
-                eprintln!("Ctrl-C handler failed: {error}; shutting down");
-            }
-        })
+        .with_graceful_shutdown(super::server_ctl::shutdown_signal())
         .await;
+    drop(_registration);
     let shutdown = host.shutdown().await;
     result.map_err(|error| format!("HTTP server failed: {error}"))?;
     shutdown?;

@@ -1863,11 +1863,13 @@ function startUI() {
         }
         const outTokens = message.usage?.completion_tokens;
         if (Number.isFinite(outTokens) && outTokens > 0 && message.elapsed > 0) {
-          const decodeMs =
-            Number.isFinite(message.ttft) && message.elapsed - message.ttft > 20
-              ? message.elapsed - message.ttft
-              : message.elapsed;
-          const tps = outTokens / (decodeMs / 1000);
+          const hasDecodeSpan =
+            Number.isFinite(message.ttft) &&
+            outTokens > 1 &&
+            message.elapsed - message.ttft > 20;
+          const tps = hasDecodeSpan
+            ? (outTokens - 1) / ((message.elapsed - message.ttft) / 1000)
+            : outTokens / (message.elapsed / 1000);
           if (Number.isFinite(tps) && tps > 0 && tps < 100000)
             stats.push(`${tps.toFixed(1)} tok/s`);
         }

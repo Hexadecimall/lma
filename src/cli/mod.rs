@@ -9,6 +9,7 @@ mod list;
 mod nss;
 mod quantize;
 mod serve;
+mod server_ctl;
 mod stop;
 mod transcribe;
 mod update;
@@ -34,6 +35,8 @@ pub(super) enum Command {
     Acp,
     Serve,
     Stop,
+    Kill,
+    Restart,
     Launch,
     List,
     Chat,
@@ -79,6 +82,8 @@ fn command_named(command: &OsStr) -> Option<Command> {
         "a" => Some(Command::Acp),
         "s" => Some(Command::Serve),
         "sp" => Some(Command::Stop),
+        "k" => Some(Command::Kill),
+        "r" => Some(Command::Restart),
         "lh" => Some(Command::Launch),
         "l" => Some(Command::List),
         "c" => Some(Command::Chat),
@@ -99,6 +104,8 @@ pub(super) fn nss_command_named(command: &OsStr) -> Option<Command> {
         "acp" => Some(Command::Acp),
         "serve" | "server" => Some(Command::Serve),
         "stop" => Some(Command::Stop),
+        "kill" => Some(Command::Kill),
+        "restart" => Some(Command::Restart),
         "launch" | "lh" => Some(Command::Launch),
         "list" => Some(Command::List),
         "chat" => Some(Command::Chat),
@@ -125,6 +132,7 @@ fn parse_command(command: Command, args: Args, syntax: Syntax) -> Result<Action,
             serve::parse(args, command)
         }
         Command::Stop => stop::parse(args),
+        Command::Kill | Command::Restart => server_ctl::parse(args, command),
         Command::Quantize => quantize::parse(args, syntax),
         Command::Fetch => fetch::parse(args),
         Command::List => list::parse(args),
@@ -174,6 +182,8 @@ mod tests {
             (vec!["a", "-m", "model.gguf", "-d"], "acp"),
             (vec!["s", "-m", "model.gguf", "-d"], "serve"),
             (vec!["sp", "-m", "local:latest", "-d"], "stop"),
+            (vec!["k", "11438", "-d"], "kill"),
+            (vec!["r", "11438", "-d"], "restart"),
             (vec!["u", "-c", "-d"], "update"),
             (vec!["lh", "-i", "-d"], "launch"),
             (vec!["c", "-i", "-d"], "chat"),
@@ -207,6 +217,8 @@ mod tests {
                 Job::Acp(_) => "acp",
                 Job::Serve(_) => "serve",
                 Job::Stop(_) => "stop",
+                Job::Kill(_) => "kill",
+                Job::Restart(_) => "restart",
                 Job::Launch(config) => {
                     assert!(config.interactive);
                     assert_eq!(config.mode, expected);
@@ -240,6 +252,8 @@ mod tests {
             "serve",
             "server",
             "stop",
+            "kill",
+            "restart",
             "launch",
             "list",
             "chat",

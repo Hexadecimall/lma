@@ -20,6 +20,7 @@ mod openai;
 mod openai_files;
 pub mod quantize;
 pub mod server;
+mod server_ctl;
 mod speculation;
 mod stop;
 mod tools;
@@ -61,6 +62,13 @@ pub fn run(mut plan: Plan) -> Result<(), String> {
         )?;
         return Ok(());
     }
+    if matches!(&plan.job, Job::Kill(_) | Job::Restart(_)) {
+        return match plan.job {
+            Job::Kill(config) => server_ctl::run_kill(config, plan.dry_run, plan.json),
+            Job::Restart(config) => server_ctl::run_restart(config, plan.dry_run, plan.json),
+            _ => unreachable!(),
+        };
+    }
     if plan.dry_run {
         print_output(&plan, plan.json)?;
         return Ok(());
@@ -83,6 +91,8 @@ pub fn run(mut plan: Plan) -> Result<(), String> {
             Ok(())
         }
         Job::Stop(config) => stop::run(config, plan.json),
+        Job::Kill(config) => server_ctl::run_kill(config, false, plan.json),
+        Job::Restart(config) => server_ctl::run_restart(config, false, plan.json),
         Job::Fetch(config) => crate::fetch::run(config),
         Job::Image(config) => imagegen::run(config),
         Job::Launch(config) => crate::tui::run(config),
