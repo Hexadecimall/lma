@@ -282,13 +282,37 @@ pub struct SttEngine {
 
 #[cfg(feature = "speech")]
 enum SttEngineInner {
-    OnnxRnnt(onnx_rnnt::OnnxRnntEngine),
+    OnnxRnnt(std::sync::Arc<onnx_rnnt::OnnxRnntEngine>),
     OnnxWhisper(onnx_whisper::OnnxWhisperEngine),
     CandleWhisper {
         directory: PathBuf,
         threads: usize,
         gpu: bool,
     },
+}
+
+#[cfg(feature = "speech")]
+pub struct SttStreamSession {
+    inner: onnx_rnnt::RnntStreamSession,
+}
+
+#[cfg(feature = "speech")]
+impl SttStreamSession {
+    pub fn push_pcm16(&mut self, bytes: &[u8]) -> Result<(String, String), String> {
+        if !bytes.len().is_multiple_of(2) {
+            return Err("PCM16 stream chunk must have an even byte length".into());
+        }
+        let mut samples = Vec::with_capacity(bytes.len() / 2);
+        for pair in bytes.chunks_exact(2) {
+            let s = i16::from_le_bytes([pair[0], pair[1]]);
+            samples.push(f32::from(s) / 32768.0);
+        }
+        self.inner.push_samples(&samples)
+    }
+
+    pub fn finish(&mut self) -> Result<(String, String), String> {
+        self.inner.finish()
+    }
 }
 
 #[cfg(feature = "speech")]
@@ -310,7 +334,9 @@ impl SttEngine {
 
         let (inner, kind_label) = match kind {
             SttModelKind::OnnxRnnt => (
-                SttEngineInner::OnnxRnnt(onnx_rnnt::OnnxRnntEngine::load(&dir, threads, gpu)?),
+                SttEngineInner::OnnxRnnt(std::sync::Arc::new(onnx_rnnt::OnnxRnntEngine::load(
+                    &dir, threads, gpu,
+                )?)),
                 "onnx-rnnt",
             ),
             SttModelKind::OnnxWhisper => (
@@ -333,6 +359,19 @@ impl SttEngine {
             model_name,
             kind_label,
         })
+    }
+
+    pub fn supports_streaming(&self) -> bool {
+        matches!(self.inner, SttEngineInner::OnnxRnnt(_))
+    }
+
+    pub fn start_stream(&self) -> Result<SttStreamSession, String> {
+        match &self.inner {
+            SttEngineInner::OnnxRnnt(engine) => Ok(SttStreamSession {
+                inner: engine.new_stream()?,
+            }),
+            _ => Err("streaming dictation requires an ONNX RNN-T model (such as nemotron)".into()),
+        }
     }
 
     pub fn transcribe_samples(

@@ -1151,6 +1151,21 @@ tr:last-child td {
     height: 34px;
     border-radius: 50%;
 }
+.mic-button.recording {
+    color: #ffffff;
+    background: #dc2626;
+    border-color: #ef4444;
+    box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.28);
+    animation: mic-pulse 1.2s ease-in-out infinite;
+}
+@keyframes mic-pulse {
+    0%, 100% {
+        box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.28);
+    }
+    50% {
+        box-shadow: 0 0 0 6px rgba(220, 38, 38, 0.12);
+    }
+}
 #attachment-status {
     font-size: 11px;
 }

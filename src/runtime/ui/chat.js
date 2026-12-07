@@ -491,6 +491,7 @@ const ICONS = {
   settings: "M4 7h16M4 17h16 M8 4v6M16 14v6",
   menu: "M4 5h16v14H4z M9 5v14",
   attach: "m8 12 7-7a3 3 0 0 1 4 4l-9 9a5 5 0 0 1-7-7l9-9 M6 14l9-9",
+  mic: "M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z M19 10v2a7 7 0 0 1-14 0v-2 M12 19v3 M8 22h8",
   send: "M12 20V4m-6 6 6-6 6 6",
   stop: "M6 6h12v12H6z",
   sun: "M12 4V2m0 20v-2m8-8h2M2 12h2m13.66-5.66 1.41-1.41M4.93 19.07l1.41-1.41m0-11.32L4.93 4.93m14.14 14.14-1.41-1.41M16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0Z",
@@ -957,6 +958,8 @@ function startUI() {
     installedModels: [],
     rememberedModel: null,
     selectedModel: null,
+    stt: { available: null, streaming: false, model: "" },
+    mic: null,
   };
   let modelIntent = 0;
   let discoveryEpoch = 0;
@@ -1497,6 +1500,21 @@ function startUI() {
     $("stop").hidden = !state.active;
     $("stop").disabled = Boolean(state.active?.controller.signal.aborted);
     $("request-progress").hidden = !state.active;
+    const micBtn = $("mic-button");
+    if (micBtn) {
+      const recording = Boolean(state.mic);
+      micBtn.disabled = busy || transport.desktop;
+      micBtn.hidden = transport.desktop;
+      micBtn.setAttribute("aria-pressed", String(recording));
+      micBtn.classList[recording ? "add" : "remove"]("recording");
+      micBtn.title = recording
+        ? "Stop voice dictation"
+        : state.stt.available === false
+          ? "Voice dictation (start server with `lma s -st nemotron`)"
+          : state.stt.streaming
+            ? `Live voice dictation (${state.stt.model || "streaming"})`
+            : "Voice dictation";
+    }
     $("attach-button").disabled = busy || c.settings.mode === "raw";
     $("attach-button").title =
       c.settings.mode === "raw"
@@ -2491,7 +2509,265 @@ function startUI() {
     state.active?.controller.abort();
     updateControls();
   });
+  function downsampleTo16kPcm16(input, sourceRate) {
+    const targetRate = 16000;
+    if (sourceRate === targetRate) {
+      const out = new Int16Array(input.length);
+      for (let i = 0; i < input.length; i++) {
+        const s = Math.max(-1, Math.min(1, input[i]));
+        out[i] = s < 0 ? s * 32768 : s * 32767;
+      }
+      return out;
+    }
+    const ratio = sourceRate / targetRate;
+    const outLen = Math.max(1, Math.floor(input.length / ratio));
+    const out = new Int16Array(outLen);
+    for (let i = 0; i < outLen; i++) {
+      const pos = i * ratio;
+      const idx = Math.floor(pos);
+      const frac = pos - idx;
+      const a = input[idx] || 0;
+      const b = input[Math.min(idx + 1, input.length - 1)] || a;
+      const s = Math.max(-1, Math.min(1, a + (b - a) * frac));
+      out[i] = s < 0 ? s * 32768 : s * 32767;
+    }
+    return out;
+  }
+
+  function encodePcm16Wav(chunks) {
+    let totalSamples = 0;
+    for (const c of chunks) totalSamples += c.length;
+    const dataBytes = totalSamples * 2;
+    const buf = new ArrayBuffer(44 + dataBytes);
+    const view = new DataView(buf);
+    const writeStr = (off, str) => {
+      for (let i = 0; i < str.length; i++) view.setUint8(off + i, str.charCodeAt(i));
+    };
+    writeStr(0, "RIFF");
+    view.setUint32(4, 36 + dataBytes, true);
+    writeStr(8, "WAVE");
+    writeStr(12, "fmt ");
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
+    view.setUint32(24, 16000, true);
+    view.setUint32(28, 32000, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    writeStr(36, "data");
+    view.setUint32(40, dataBytes, true);
+    let offset = 44;
+    for (const c of chunks) {
+      for (let i = 0; i < c.length; i++) {
+        view.setInt16(offset, c[i], true);
+        offset += 2;
+      }
+    }
+    return new Blob([buf], { type: "audio/wav" });
+  }
+
+  function authHeaders(extra = {}) {
+    return state.apiKey
+      ? { ...extra, Authorization: `Bearer ${state.apiKey}` }
+      : extra;
+  }
+
+  async function probeAudioStatus() {
+    if (transport.desktop || typeof fetch !== "function") return state.stt;
+    try {
+      const resp = await fetch("/v1/audio/status", { headers: authHeaders() });
+      if (resp.ok) {
+        const data = await resp.json();
+        state.stt = {
+          available: Boolean(data?.available),
+          streaming: Boolean(data?.streaming),
+          model: typeof data?.model === "string" ? data.model : "",
+        };
+      }
+    } catch {
+      // Ignore if endpoint is unavailable or running in unit tests.
+    }
+    return state.stt;
+  }
+
+  function applyDictatedText(prefix, spoken) {
+    const clean = (spoken || "").trim();
+    const joined = !clean
+      ? prefix
+      : !prefix || /\s$/.test(prefix)
+        ? `${prefix}${clean}`
+        : `${prefix} ${clean}`;
+    $("prompt").value = joined;
+    syncDraft();
+    resizeComposer();
+    updateControls();
+  }
+
+  async function stopDictation() {
+    const mic = state.mic;
+    if (!mic) return;
+    state.mic = null;
+    updateControls();
+    try {
+      mic.processor.disconnect();
+      mic.source.disconnect();
+      for (const track of mic.stream.getTracks()) track.stop();
+      await mic.ctx.close();
+    } catch {
+      // Best-effort audio teardown.
+    }
+    try {
+      if (mic.streaming && mic.sessionId) {
+        if (mic.pendingSamples.length > 0) {
+          const tail = new Int16Array(mic.pendingSamples);
+          mic.pendingSamples = [];
+          mic.chain = mic.chain.then(() => sendStreamChunk(mic, tail));
+        }
+        await mic.chain;
+        const resp = await fetch(
+          `/v1/audio/stream/finish?session_id=${encodeURIComponent(mic.sessionId)}`,
+          { method: "POST", headers: authHeaders() },
+        );
+        if (resp.ok) {
+          const data = await resp.json();
+          if (typeof data?.text === "string") {
+            applyDictatedText(mic.prefix, data.text);
+          }
+        }
+      } else if (mic.recordedChunks.length > 0) {
+        toast("Transcribing…");
+        const wav = encodePcm16Wav(mic.recordedChunks);
+        const form = new FormData();
+        form.append("file", wav, "dictation.wav");
+        const resp = await fetch("/v1/audio/transcriptions", {
+          method: "POST",
+          headers: authHeaders(),
+          body: form,
+        });
+        if (!resp.ok) {
+          const err = await resp.json().catch(() => ({}));
+          throw new Error(
+            err?.error?.message || `Transcription failed (HTTP ${resp.status})`,
+          );
+        }
+        const data = await resp.json();
+        if (typeof data?.text === "string") {
+          applyDictatedText(mic.prefix, data.text);
+        }
+      }
+      $("prompt").focus();
+    } catch (error) {
+      toast(error?.message || "Voice dictation failed.");
+    }
+  }
+
+  async function sendStreamChunk(mic, pcm16) {
+    if (!mic.sessionId || pcm16.length === 0) return;
+    const resp = await fetch(
+      `/v1/audio/stream/chunk?session_id=${encodeURIComponent(mic.sessionId)}`,
+      {
+        method: "POST",
+        headers: authHeaders({ "Content-Type": "application/octet-stream" }),
+        body: new Uint8Array(pcm16.buffer, pcm16.byteOffset, pcm16.byteLength),
+      },
+    );
+    if (!resp.ok) return;
+    const data = await resp.json();
+    if (typeof data?.text === "string" && data.text.length > 0) {
+      applyDictatedText(mic.prefix, data.text);
+    }
+  }
+
+  async function toggleDictation() {
+    if (state.mic) {
+      await stopDictation();
+      return;
+    }
+    if (transport.desktop || locked()) return;
+    if (
+      typeof navigator === "undefined" ||
+      !navigator.mediaDevices ||
+      typeof navigator.mediaDevices.getUserMedia !== "function"
+    ) {
+      toast("Microphone access requires a browser with Web Audio on localhost or HTTPS.");
+      return;
+    }
+    const status = await probeAudioStatus();
+    if (!status.available) {
+      toast("Start the server with `-st nemotron` (or `-st DIR`) to enable voice dictation.");
+      updateControls();
+      return;
+    }
+    let sessionId = null;
+    if (status.streaming) {
+      try {
+        const resp = await fetch("/v1/audio/stream/start", {
+          method: "POST",
+          headers: authHeaders(),
+        });
+        if (resp.ok) {
+          const data = await resp.json();
+          sessionId = data?.session_id || null;
+        }
+      } catch {
+        sessionId = null;
+      }
+    }
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch (error) {
+      toast(`Microphone permission denied: ${error?.message || "unavailable"}`);
+      return;
+    }
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    const ctx = new AudioCtx();
+    const source = ctx.createMediaStreamSource(stream);
+    const processor = ctx.createScriptProcessor(4096, 1, 1);
+    const mic = {
+      stream,
+      ctx,
+      source,
+      processor,
+      prefix: $("prompt").value,
+      streaming: Boolean(sessionId),
+      sessionId,
+      pendingSamples: [],
+      recordedChunks: [],
+      chain: Promise.resolve(),
+    };
+    const STREAM_CHUNK_SAMPLES = 8960; // 560ms @ 16kHz (1 Nemotron chunk)
+    processor.onaudioprocess = (event) => {
+      if (state.mic !== mic) return;
+      const input = event.inputBuffer.getChannelData(0);
+      const pcm = downsampleTo16kPcm16(input, ctx.sampleRate);
+      if (mic.streaming) {
+        for (let i = 0; i < pcm.length; i++) mic.pendingSamples.push(pcm[i]);
+        while (mic.pendingSamples.length >= STREAM_CHUNK_SAMPLES) {
+          const slice = new Int16Array(
+            mic.pendingSamples.splice(0, STREAM_CHUNK_SAMPLES),
+          );
+          mic.chain = mic.chain
+            .then(() => sendStreamChunk(mic, slice))
+            .catch(() => {});
+        }
+      } else {
+        mic.recordedChunks.push(pcm);
+      }
+    };
+    source.connect(processor);
+    processor.connect(ctx.destination);
+    state.mic = mic;
+    updateControls();
+    toast(mic.streaming ? "Listening (live)…" : "Recording… click mic to stop");
+  }
+
   $("attach-button").addEventListener("click", () => $("image-input").click());
+  if ($("mic-button")) {
+    $("mic-button").addEventListener("click", () => {
+      toggleDictation();
+    });
+  }
   $("image-input").addEventListener("change", (event) =>
     attach(Array.from(event.target.files || [])),
   );
@@ -2720,6 +2996,7 @@ function startUI() {
     ["refresh-model", "Regenerate", "Reconnect"],
     ["open-export", "Download", "Export conversation"],
     ["attach-button", "attach", "Attach images"],
+    ["mic-button", "mic", "Voice dictation"],
     ["send", "send", "Send message"],
     ["stop", "stop", "Stop generation"],
     ["close-model", "close", "Close model picker"],
