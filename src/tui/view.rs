@@ -58,10 +58,14 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         ]),
         Line::styled(
             format!(
-                "{} · ctx {} · {} · /help · /logs",
+                "{} · ctx {} · {}{} · /help · /logs",
                 if app.raw { "raw" } else { "chat" },
                 app.config.context,
-                gpu_label
+                gpu_label,
+                app.stt_label
+                    .as_deref()
+                    .map(|s| format!(" · stt {s}"))
+                    .unwrap_or_default()
             ),
             Style::default().fg(Color::DarkGray),
         ),
@@ -187,10 +191,13 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         );
     }
 
-    let composer = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .title(format!(
+    let composer_title = if let Some(started) = app.mic_recording {
+        format!(
+            " ● Listening ({:.1}s · live) · Ctrl+T / Esc stops ",
+            started.elapsed().as_secs_f32()
+        )
+    } else {
+        format!(
             " {}{} ",
             if app.raw { "Raw prompt" } else { "Message" },
             if app.images.is_empty() {
@@ -198,9 +205,16 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             } else {
                 format!(" · {} images", app.images.len())
             }
-        ))
+        )
+    };
+    let composer = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .title(composer_title)
         .border_style(Style::default().fg(
-            if app.focus == Focus::Composer && app.panel.is_none() {
+            if app.mic_recording.is_some() {
+                Color::LightRed
+            } else if app.focus == Focus::Composer && app.panel.is_none() {
                 Color::Cyan
             } else {
                 Color::DarkGray

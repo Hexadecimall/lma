@@ -3,7 +3,7 @@
 mod attachments;
 mod chat;
 mod editor;
-mod logs;
+pub(crate) mod logs;
 mod markdown;
 mod setup;
 mod state;

@@ -302,6 +302,16 @@ impl OrtRuntime {
                     continue;
                 }
 
+                crate::tui::logs::emit(
+                    "onnx_runtime_init",
+                    &format!(
+                        "loaded {} | ort_version={} | c_api=v{} | has_coreml={}",
+                        path.display(),
+                        version,
+                        ORT_API_VERSION,
+                        append_coreml.is_some()
+                    ),
+                );
                 return Ok(Self {
                     _lib: lib,
                     vtable,
@@ -376,8 +386,28 @@ impl OrtRuntime {
                     std::mem::transmute(*self.vtable.add(SLOT_CREATE_SESSION));
                 let mut session = ptr::null_mut();
                 let encoded = encode_ort_path(model_path)?;
+                let t0 = std::time::Instant::now();
                 self.check(create_sess(self.env, encoded.as_ptr(), opts, &mut session))
                     .map_err(|e| format!("failed to load ONNX model {}: {e}", model_path.display()))?;
+                let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                crate::tui::logs::emit(
+                    "onnx_session_load",
+                    &format!(
+                        "file={} | ep={} | intra_threads={} | inter_threads=1 | spin={} | graph_opt=ALL | load={:.1} ms",
+                        model_path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| model_path.display().to_string()),
+                        if use_coreml && self.append_coreml.is_some() {
+                            "CoreML+CPU"
+                        } else {
+                            "CPU"
+                        },
+                        threads.clamp(1, 64),
+                        if disable_spinning { "off" } else { "on" },
+                        load_ms,
+                    ),
+                );
                 Ok(session)
             })();
 

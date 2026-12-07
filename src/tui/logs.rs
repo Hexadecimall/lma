@@ -4,12 +4,16 @@ use llama_cpp_sys_2 as sys;
 use std::{
     collections::VecDeque,
     ffi::CStr,
-    sync::{Mutex, OnceLock},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 const MAX_ENTRIES: usize = 512;
 const MAX_ENTRY: usize = 4096;
 static BUFFER: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
+static CAPTURING: AtomicBool = AtomicBool::new(false);
 
 fn buffer() -> &'static Mutex<VecDeque<String>> {
     BUFFER.get_or_init(|| Mutex::new(VecDeque::new()))
@@ -47,6 +51,7 @@ pub struct NativeLogs;
 impl NativeLogs {
     /// Install before loading, and drop only after worker teardown.
     pub fn capture() -> Self {
+        CAPTURING.store(true, Ordering::SeqCst);
         if let Ok(mut logs) = buffer().lock() {
             logs.clear();
         }
@@ -61,12 +66,30 @@ impl NativeLogs {
 }
 impl Drop for NativeLogs {
     fn drop(&mut self) {
+        CAPTURING.store(false, Ordering::SeqCst);
         unsafe {
             sys::llama_log_set(None, std::ptr::null_mut());
             sys::ggml_log_set(None, std::ptr::null_mut());
             #[cfg(feature = "vision")]
             sys::mtmd_helper_log_set(None, std::ptr::null_mut());
         }
+    }
+}
+
+/// Emit llama.cpp-style runtime diagnostics (ONNX Runtime, STT, mic capture):
+/// routes cleanly into the bounded TUI `/logs` buffer when TUI capture is active,
+/// and prints directly to `stderr` for CLI (`lma t`) and server (`lma s`) runs.
+pub(crate) fn emit(tag: &str, message: &str) {
+    let line = format!("[{tag}] {}\n", sanitize(message));
+    if CAPTURING.load(Ordering::Relaxed) {
+        if let Ok(mut logs) = buffer().lock() {
+            if logs.len() == MAX_ENTRIES {
+                logs.pop_front();
+            }
+            logs.push_back(line);
+        }
+    } else {
+        eprint!("{line}");
     }
 }
 

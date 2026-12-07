@@ -242,9 +242,32 @@ impl OnnxRnntEngine {
         let enc_path = directory.join(&spec.encoder.filename);
         let dec_path = directory.join(&spec.decoder.filename);
         let jnt_path = directory.join(&spec.joiner.filename);
+        let t_load = std::time::Instant::now();
         let encoder = runtime.create_session(&enc_path, enc_threads, use_coreml, false)?;
         let decoder = runtime.create_session(&dec_path, threads.min(2), false, false)?;
         let joiner = runtime.create_session(&jnt_path, threads.min(2), false, false)?;
+        crate::tui::logs::emit(
+            "stt_rnnt_load",
+            &format!(
+                "dir={} | type={} | sr={} | mels={} | fft={} | hop={} | chunk={} ({:.0}ms) | subsampling={} | enc={}x{} | dec={}x{} | vocab={} (blank={}) | total_load={:.1} ms",
+                directory.display(),
+                if spec.model_type.is_empty() { "rnnt" } else { &spec.model_type },
+                spec.sample_rate,
+                spec.num_mels,
+                spec.fft_size,
+                spec.hop_length,
+                spec.chunk_samples,
+                spec.chunk_samples as f64 * 1000.0 / spec.sample_rate as f64,
+                spec.subsampling_factor,
+                spec.encoder.num_hidden_layers,
+                spec.encoder.hidden_size,
+                spec.decoder.num_hidden_layers,
+                spec.decoder.hidden_size,
+                vocab.len(),
+                spec.blank_id,
+                t_load.elapsed().as_secs_f64() * 1000.0,
+            ),
+        );
 
         let n_freqs = spec.fft_size / 2 + 1;
         let mel_filters = build_slaney_mel_filters(spec.num_mels, spec.fft_size, spec.sample_rate);
@@ -363,8 +386,17 @@ impl OnnxRnntEngine {
 
         // Trim leading and trailing dead silence (keeping 160ms margin) to avoid
         // encoding empty chunks through the 24-layer FastConformer.
+        let t_total = std::time::Instant::now();
         let (trimmed, trim_offset_samples) = trim_silence(samples, 0.003, SAMPLE_RATE / 6);
         if trimmed.is_empty() {
+            crate::tui::logs::emit(
+                "stt_rnnt_infer",
+                &format!(
+                    "audio={:.2}s ({} samples) | all silence skipped",
+                    samples.len() as f64 / SAMPLE_RATE as f64,
+                    samples.len()
+                ),
+            );
             return Ok(Transcript {
                 text: String::new(),
                 language: language.map(str::to_owned).or_else(|| Some("en".into())),
@@ -386,7 +418,9 @@ impl OnnxRnntEngine {
 
         // 1 trailing flush chunk (560ms = 7 encoder steps) cleanly flushes the final word
         // without wasting an extra 33ms encoder pass.
+        let t_mel0 = std::time::Instant::now();
         let total_frames = self.compute_mel_features(trimmed, self.spec.chunk_samples);
+        let mel_ms = t_mel0.elapsed().as_secs_f64() * 1000.0;
         let n_mel_frames = total_frames.len() / n_mels;
 
         let mut cache_ch: OrtValue = runtime.tensor_f32(
@@ -419,6 +453,8 @@ impl OnnxRnntEngine {
         let mut global_enc_frame = 0u64;
 
         let mut pos = 0usize;
+        let mut chunks_run = 0usize;
+        let t_enc0 = std::time::Instant::now();
         while pos < n_mel_frames {
             let take = (n_mel_frames - pos).min(chunk_frames);
             let mut window_buf = vec![0.0f32; window_frames * n_mels];
@@ -432,6 +468,7 @@ impl OnnxRnntEngine {
             let tail_start = chunk_start_in_win + (chunk_frames - pre_cache_frames) * n_mels;
             pre_cache.copy_from_slice(&window_buf[tail_start..tail_start + pre_cache_frames * n_mels]);
             pos += chunk_frames;
+            chunks_run += 1;
 
             self.process_encoder_window(
                 window_buf,
@@ -449,6 +486,25 @@ impl OnnxRnntEngine {
                 audio_duration_ms,
             )?;
         }
+        let infer_ms = t_enc0.elapsed().as_secs_f64() * 1000.0;
+        let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+        let audio_sec = samples.len() as f64 / SAMPLE_RATE as f64;
+        crate::tui::logs::emit(
+            "stt_rnnt_infer",
+            &format!(
+                "audio={:.2}s (trimmed={:.2}s) | mel={:.1}ms ({} frames) | chunks={} ({:.1}ms/chunk) | infer={:.1}ms | tokens={} | total={:.1}ms ({:.1}x RT)",
+                audio_sec,
+                trimmed.len() as f64 / SAMPLE_RATE as f64,
+                mel_ms,
+                n_mel_frames,
+                chunks_run,
+                if chunks_run > 0 { infer_ms / chunks_run as f64 } else { 0.0 },
+                infer_ms,
+                emitted.len(),
+                total_ms,
+                if total_ms > 0.0 { (audio_sec * 1000.0) / total_ms } else { 0.0 },
+            ),
+        );
 
         let text = decode_pieces(&self.vocab, &emitted);
         let segments = if text.is_empty() {
@@ -740,6 +796,9 @@ impl RnntStreamSession {
         let frame_step_ms =
             ((hop * self.engine.spec.subsampling_factor) as u64 * 1000) / SAMPLE_RATE as u64;
 
+        let t_chunk = std::time::Instant::now();
+        let before_tokens = self.emitted_tokens.len();
+        let mut chunks_ran = 0usize;
         let needed_for_full_chunk = (chunk_frames - 1) * hop + n_fft;
         loop {
             let avail_frames = if self.pending_audio.len() >= n_fft {
@@ -770,6 +829,7 @@ impl RnntStreamSession {
             let tail_start = chunk_start + (chunk_frames - pre_cache_frames) * n_mels;
             self.pre_cache
                 .copy_from_slice(&window_buf[tail_start..tail_start + pre_cache_frames * n_mels]);
+            chunks_ran += 1;
 
             self.engine.process_encoder_window(
                 window_buf,
@@ -790,6 +850,20 @@ impl RnntStreamSession {
             if flush_partial && take < chunk_frames {
                 break;
             }
+        }
+        if chunks_ran > 0 {
+            let elapsed_ms = t_chunk.elapsed().as_secs_f64() * 1000.0;
+            crate::tui::logs::emit(
+                if flush_partial { "stt_stream_finish" } else { "stt_stream_chunk" },
+                &format!(
+                    "chunks={} | elapsed={:.1}ms ({:.1}x RT) | new_tokens={} | total_tokens={}",
+                    chunks_ran,
+                    elapsed_ms,
+                    if elapsed_ms > 0.0 { (chunks_ran as f64 * 560.0) / elapsed_ms } else { 0.0 },
+                    self.emitted_tokens.len().saturating_sub(before_tokens),
+                    self.emitted_tokens.len(),
+                ),
+            );
         }
 
         let full = decode_pieces(&self.engine.vocab, &self.emitted_tokens);

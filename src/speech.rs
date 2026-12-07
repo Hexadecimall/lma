@@ -27,17 +27,28 @@ pub fn resolve_model_directory(input: &Path) -> Result<(PathBuf, &'static str), 
 }
 
 fn resolve_model_inner(input: &Path) -> Result<(PathBuf, SttModelKind), String> {
-    if let Some(alias) = input.to_str()
-        && matches!(alias.to_ascii_lowercase().as_str(), "nemotron" | "vscode" | "vscode-stt")
-    {
-        for root in vscode_dictation_roots() {
-            if let Some(found) = scan_for_stt_dir(&root, 4) {
-                return Ok(found);
+    if let Some(alias) = input.to_str() {
+        let lower = alias.to_ascii_lowercase();
+        if lower == "auto" {
+            for root in default_stt_search_roots() {
+                if let Some(found) = scan_for_stt_dir(&root, 4) {
+                    return Ok(found);
+                }
             }
+            return Err(
+                "no local STT model found automatically under ~/.lma/models or VS Code chatDictationModels; pass `-st DIR` with any ONNX RNN-T, ONNX Whisper, or Whisper safetensors directory".into(),
+            );
         }
-        return Err(
-            "VS Code dictation model (nemotron-speech-streaming) not found under chatDictationModels; pass -m DIR with the model directory".into(),
-        );
+        if matches!(lower.as_str(), "nemotron" | "vscode" | "vscode-stt") {
+            for root in vscode_dictation_roots() {
+                if let Some(found) = scan_for_stt_dir(&root, 4) {
+                    return Ok(found);
+                }
+            }
+            return Err(
+                "no VS Code dictation model found under chatDictationModels; pass -m DIR (or -st DIR) with your STT model directory".into(),
+            );
+        }
     }
     if let Some(kind) = detect_model_kind(input) {
         return Ok((input.to_path_buf(), kind));
@@ -107,6 +118,16 @@ fn scan_for_stt_dir(root: &Path, depth: usize) -> Option<(PathBuf, SttModelKind)
         }
     }
     None
+}
+
+fn default_stt_search_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(root) = crate::models::storage::root() {
+        roots.push(root.join("stt"));
+        roots.push(root.join("models"));
+    }
+    roots.extend(vscode_dictation_roots());
+    roots
 }
 
 fn vscode_dictation_roots() -> Vec<PathBuf> {
@@ -460,6 +481,9 @@ mod backend;
 #[cfg(feature = "speech")]
 #[path = "speech/ort.rs"]
 mod ort;
+#[cfg(feature = "speech")]
+#[path = "speech/mic.rs"]
+pub mod mic;
 #[cfg(feature = "speech")]
 #[path = "speech/onnx_rnnt.rs"]
 mod onnx_rnnt;

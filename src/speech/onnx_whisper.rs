@@ -111,8 +111,19 @@ impl OnnxWhisperEngine {
 
         let runtime = shared_runtime()?;
         let use_coreml = gpu && cfg!(target_os = "macos");
+        let t_load = std::time::Instant::now();
         let encoder = runtime.create_session(&enc_path, threads, use_coreml, false)?;
         let decoder = runtime.create_session(&dec_path, threads, use_coreml, false)?;
+        crate::tui::logs::emit(
+            "stt_whisper_onnx_load",
+            &format!(
+                "dir={} | mels={} | vocab={} | load={:.1} ms",
+                directory.display(),
+                cfg.num_mel_bins,
+                cfg.vocab_size,
+                t_load.elapsed().as_secs_f64() * 1000.0,
+            ),
+        );
 
         let enc_in = encoder.input_names()?;
         let enc_out = encoder.output_names()?;
@@ -197,6 +208,7 @@ impl OnnxWhisperEngine {
             self.tokenizer.token_to_id(&format!("<|{lang_code}|>"))
         };
 
+        let t_total = std::time::Instant::now();
         let mut segments = Vec::new();
         for (chunk_idx, chunk) in samples.chunks(WHISPER_CHUNK_SAMPLES).enumerate() {
             if chunk.iter().all(|s| s.abs() < 1e-6) {
@@ -275,6 +287,18 @@ impl OnnxWhisperEngine {
             .map(|s| s.text.as_str())
             .collect::<Vec<_>>()
             .join(" ");
+        let elapsed_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+        let audio_sec = samples.len() as f64 / SAMPLE_RATE as f64;
+        crate::tui::logs::emit(
+            "stt_whisper_onnx_infer",
+            &format!(
+                "audio={:.2}s | segments={} | elapsed={:.1}ms ({:.1}x RT)",
+                audio_sec,
+                segments.len(),
+                elapsed_ms,
+                if elapsed_ms > 0.0 { (audio_sec * 1000.0) / elapsed_ms } else { 0.0 },
+            ),
+        );
         Ok(Transcript {
             text,
             language: Some(lang_code.to_string()),

@@ -9,7 +9,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEventKind};
 use serde_json::{Value, json};
 use std::{fs::OpenOptions, io::Write, path::Path, time::Instant};
 
-pub const HELP: &str = "Keys\nEnter / Ctrl+Enter send · Shift+Enter newline · Alt+Enter fallback\nEnhanced keyboard input is enabled on supporting terminals; legacy terminals may collapse Shift+Enter into Enter.\n←/→ Home/End edit · ↑/↓ move between input lines · Ctrl+A/E line start/end · Ctrl+U clear to line start\nMouse wheel / PgUp/PgDn scroll · Tab switch composer/history · history ↑/↓ scroll\nCtrl+Home/End oldest/latest from either focus · history Home/End oldest/latest\nScrolled history stays in place as replies stream; Ctrl+End resumes following output.\nEsc cancel generation / close panel · Ctrl+C cancel while busy, quit while idle · Ctrl+Q quit\n\nCommands\n/help                 this panel; Esc closes\n/new                  clear in-memory conversation and attachments (keep system/sampling)\n/models               return to setup; unload this model and clear conversation\n/system TEXT          replace system prompt; /system alone clears it\n/tokens N|off         reply cap; off = no reply cap, bounded by remaining context\n/tokens               show current reply cap; model remains loaded at the limit\n/temperature N        sampling temperature, 0–2 (0 = greedy)\n/raw                  raw completion: composer only, no history/system/template/images\n/chat                 native chat template with history and optional system\n/markdown             render assistant Markdown (default)\n/plain                show literal assistant text, without Markdown formatting\n/image FILE           attach PNG/JPEG; requires a vision projector; path is literal, no shell expansion\n/save FILE            export completed text conversation; new file only, never overwrite\n/logs                 latest bounded native logs (512 entries, 4 KiB each); Esc closes\n/quit                 quit; nothing is saved automatically\n\nMarkdown: headings, emphasis, code, lists, quotes and visible links. Code/links never execute.\nNo tools, code execution, external agents, or hidden history. /plain shows literal Markdown.\nImages: at most 8 per request, 8 MiB each, 16 MiB decoded total, 24 MiB JSON (history included).\nThe engine checks exact prompt + output context budget; history is never silently trimmed.\nReplies stream as they are generated. Cancelled or failed partial replies are not added to history.";
+pub const HELP: &str = "Keys\nEnter / Ctrl+Enter send · Shift+Enter newline · Alt+Enter fallback\nCtrl+T toggle live voice dictation (mic) · Esc stops dictation / cancels generation / closes panel\nEnhanced keyboard input is enabled on supporting terminals; legacy terminals may collapse Shift+Enter into Enter.\n←/→ Home/End edit · ↑/↓ move between input lines · Ctrl+A/E line start/end · Ctrl+U clear to line start\nMouse wheel / PgUp/PgDn scroll · Tab switch composer/history · history ↑/↓ scroll\nCtrl+Home/End oldest/latest from either focus · history Home/End oldest/latest\nScrolled history stays in place as replies stream; Ctrl+End resumes following output.\nCtrl+C cancel while busy, quit while idle · Ctrl+Q quit\n\nCommands\n/help                 this panel; Esc closes\n/mic, /voice          toggle live microphone voice dictation (Ctrl+T)\n/stt [DIR|auto]       load/switch local STT model (ONNX RNN-T, ONNX Whisper, Whisper safetensors)\n/transcribe FILE      transcribe a local WAV file into the composer\n/new, /clear          clear in-memory conversation and attachments (keep system/sampling)\n/models               return to setup; unload this model and clear conversation\n/system TEXT          replace system prompt; /system alone clears it\n/tokens N|off         reply cap; off = no reply cap, bounded by remaining context\n/tokens               show current reply cap; model remains loaded at the limit\n/temperature N        sampling temperature, 0–2 (0 = greedy)\n/raw                  raw completion: composer only, no history/system/template/images\n/chat                 native chat template with history and optional system\n/markdown             render assistant Markdown (default)\n/plain                show literal assistant text, without Markdown formatting\n/image FILE           attach PNG/JPEG; requires a vision projector; path is literal, no shell expansion\n/save FILE            export completed text conversation; new file only, never overwrite\n/logs                 latest bounded native logs (llama.cpp + ONNX/STT diagnostics); Esc closes\n/quit, /exit          quit; nothing is saved automatically\n\nMarkdown: headings, emphasis, code, lists, quotes and visible links. Code/links never execute.\nNo tools, code execution, external agents, or hidden history. /plain shows literal Markdown.\nImages: at most 8 per request, 8 MiB each, 16 MiB decoded total, 24 MiB JSON (history included).\nThe engine checks exact prompt + output context budget; history is never silently trimmed.\nReplies stream as they are generated. Cancelled or failed partial replies are not added to history.";
 
 #[derive(Clone)]
 pub struct Message {
@@ -34,6 +34,9 @@ pub enum Action {
     Cancel,
     Quit,
     Models,
+    ToggleMic,
+    LoadStt(String),
+    TranscribeFile(String),
 }
 
 pub struct App {
@@ -60,6 +63,8 @@ pub struct App {
     pub usage: String,
     pub partial: String,
     pub partial_status: Option<&'static str>,
+    pub mic_recording: Option<Instant>,
+    pub stt_label: Option<String>,
 }
 
 impl App {
@@ -92,10 +97,12 @@ impl App {
             history_height: 10,
             markdown_enabled: true,
             markdown_cache: markdown::Cache::default(),
-            notice: "Local, memory-only chat · /help for keys and commands".into(),
+            notice: "Local, memory-only chat · Ctrl+T mic · /help for keys and commands".into(),
             usage: String::new(),
             partial: String::new(),
             partial_status: None,
+            mic_recording: None,
+            stt_label: None,
         }
     }
     /// Keep the same top visible line while content grows, unless following live output.
@@ -123,7 +130,11 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Char('q') if ctrl => return Action::Quit,
+            KeyCode::Char('t') if ctrl && self.busy.is_none() => return Action::ToggleMic,
             KeyCode::Char('c') if ctrl => {
+                if self.mic_recording.is_some() {
+                    return Action::ToggleMic;
+                }
                 return if self.busy.is_some() {
                     Action::Cancel
                 } else {
@@ -131,6 +142,9 @@ impl App {
                 };
             }
             KeyCode::Esc => {
+                if self.mic_recording.is_some() {
+                    return Action::ToggleMic;
+                }
                 if self.busy.is_some() {
                     return Action::Cancel;
                 }
@@ -235,6 +249,22 @@ impl App {
                 else { attachments::read(Path::new(arg), self.vision, count, bytes).map(|image| {
                     let name = one_line(&image.name); self.images.push(image); format!("Attached {name}; /new clears all attachments")
                 }) }
+            }
+            "/mic" | "/voice" if arg.is_empty() => {
+                action = Action::ToggleMic;
+                Ok(String::new())
+            }
+            "/stt" if arg.is_empty() => Ok(match &self.stt_label {
+                Some(label) => format!("Active STT model: {label} · Ctrl+T or /mic to dictate · /stt DIR to switch"),
+                None => "No STT model loaded yet · press Ctrl+T (or /stt auto / /stt DIR) to load one".into(),
+            }),
+            "/stt" => {
+                action = Action::LoadStt(arg.to_string());
+                Ok(format!("Loading STT model {}…", one_line(arg)))
+            }
+            "/transcribe" | "/audio" if !arg.is_empty() => {
+                action = Action::TranscribeFile(arg.to_string());
+                Ok(format!("Transcribing {}…", one_line(arg)))
             }
             "/save" if !arg.is_empty() => self.export(Path::new(arg)).map(|()| format!("Exported completed conversation to {}", one_line(arg))),
             _ => Err("Unknown command or invalid arguments. Use /help. Paths are literal (no quotes or shell expansion).".into()),
