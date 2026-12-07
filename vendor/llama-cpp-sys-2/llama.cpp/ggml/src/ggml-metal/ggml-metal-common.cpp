@@ -41,11 +41,30 @@ bool ggml_metal_op_mul_mat_use_mm(const struct ggml_tensor * op, bool has_simdgr
            has_simdgroup_mm && ne00 >= 64 && ne11 > 8;
 }
 
-bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm) {
+bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm, bool has_tensor) {
     const int64_t ne00 = op->src[0]->ne[0];
+    const int64_t ne02 = op->src[0]->ne[2];
+    const int64_t ne20 = op->src[2]->ne[0];
     const int64_t ne21 = op->src[2]->ne[1];
 
-    return has_simdgroup_mm && ne00 >= 64 && ne21 >= 32;
+    if (!has_simdgroup_mm || ne00 < 64) {
+        return false;
+    }
+
+    if (ne21 >= 32) {
+        return true;
+    }
+
+    // On Metal 4 (tensor matmul2d), kernel_mul_mm_id skips the upper 16-row half
+    // when an expert receives <=16 tokens, so grouping tokens by expert beats
+    // per-token mul_mv_id down to n=8 (covering MoE speculative verification
+    // and short prefills). Guard against map0's instantiated ne20 and threadgroup limits.
+    const bool map0_ok = ne02 > 0 && ne02 <= 1024 &&
+        (ne20 == 1 || ne20 == 2 || ne20 == 4 || ne20 == 5 || ne20 == 6 ||
+         ne20 == 8 || ne20 == 10 || ne20 == 16 || ne20 == 22) &&
+        (ne02 * ne20 * (int64_t) sizeof(uint16_t) <= 32768);
+
+    return has_tensor && map0_ok && ne21 >= 8;
 }
 
 // the most src1 rows of the few-row MMA kernels
