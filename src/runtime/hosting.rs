@@ -153,6 +153,7 @@ fn same_resident(left: &ServeConfig, right: &ServeConfig) -> bool {
         expert_cache_mib,
         host,
         port,
+        lan,
         api,
         client,
         client_json: _,
@@ -176,6 +177,7 @@ fn same_resident(left: &ServeConfig, right: &ServeConfig) -> bool {
         && expert_cache_mib == &right.expert_cache_mib
         && host == &right.host
         && port == &right.port
+        && lan == &right.lan
         && api == &right.api
         && client == &right.client
         && gpu_layers == &right.gpu_layers

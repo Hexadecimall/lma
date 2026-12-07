@@ -563,7 +563,15 @@ fn format_ps_table(entries: &[PsEntry]) -> String {
             .pid
             .map(|p| p.to_string())
             .unwrap_or_else(|| "-".into());
-        let addr = format!("{}:{}", safe(&entry.host), entry.port);
+        let addr = if entry.host == "0.0.0.0" {
+            if let Some(lan_ip) = super::lan::local_lan_ipv4() {
+                format!("{lan_ip}:{} (LAN)", entry.port)
+            } else {
+                format!("{}:{} (LAN)", safe(&entry.host), entry.port)
+            }
+        } else {
+            format!("{}:{}", safe(&entry.host), entry.port)
+        };
         let mem = entry
             .rss_bytes
             .map(format_bytes)
@@ -870,10 +878,17 @@ fn split_cmdline(cmdline: &str) -> Vec<String> {
 
 fn extract_host_port(args: &[String]) -> (String, u16) {
     let mut host = "127.0.0.1".to_string();
+    let mut explicit_host = false;
+    let mut lan = false;
     let mut port = 8080u16;
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
+        if matches!(arg, "-l" | "--lan") {
+            lan = true;
+            i += 1;
+            continue;
+        }
         if matches!(arg, "-pt" | "--port") {
             if let Some(val) = args.get(i + 1)
                 && let Ok(parsed) = val.parse::<u16>()
@@ -893,16 +908,21 @@ fn extract_host_port(args: &[String]) -> (String, u16) {
         if matches!(arg, "-ht" | "--host") {
             if let Some(val) = args.get(i + 1) {
                 host = val.clone();
+                explicit_host = true;
             }
             i += 2;
             continue;
         }
         if let Some(val) = arg.strip_prefix("-ht=").or_else(|| arg.strip_prefix("--host=")) {
             host = val.to_string();
+            explicit_host = true;
             i += 1;
             continue;
         }
         i += 1;
+    }
+    if lan && !explicit_host {
+        host = "0.0.0.0".into();
     }
     (host, port)
 }

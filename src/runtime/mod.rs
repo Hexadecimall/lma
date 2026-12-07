@@ -11,6 +11,7 @@ mod hosting;
 mod imagegen;
 mod greedy;
 mod inference;
+mod lan;
 pub(crate) mod launch;
 mod list;
 mod llama_api;

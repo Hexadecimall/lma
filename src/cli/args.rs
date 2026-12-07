@@ -210,6 +210,7 @@ fn short_flags(command: Command) -> &'static [(&'static str, &'static str, bool)
             ("-ct", "--client", true),
             ("-ht", "--host", true),
             ("-pt", "--port", true),
+            ("-l", "--lan", false),
             ("-ay", "--api-key", true),
             ("-tt", "--target", true),
             ("-i", "--interactive", false),

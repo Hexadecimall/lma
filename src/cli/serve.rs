@@ -16,6 +16,7 @@ pub(super) fn parse(mut args: Args, command: Command) -> Result<Action, String> 
     let mut interactive = false;
     let mut target = LaunchTarget::default();
     let mut explicit_api = false;
+    let mut explicit_host = false;
     let mut syntax = Syntax::Friendly;
     let mut config = ServeConfig::default();
     let mut model = None;
@@ -51,7 +52,7 @@ pub(super) fn parse(mut args: Args, command: Command) -> Result<Action, String> 
         if command == Command::Acp
             && matches!(
                 name,
-                "--host" | "--port" | "--api" | "--client" | "--api-key" | "--interactive"
+                "--host" | "--port" | "--lan" | "--api" | "--client" | "--api-key" | "--interactive"
             )
         {
             return Err(format!("{name} is not used by the stdio ACP agent"));
@@ -228,7 +229,14 @@ pub(super) fn parse(mut args: Args, command: Command) -> Result<Action, String> 
                     ));
                 }
             }
-            "--host" => config.host = args.text(&flag)?,
+            "--host" => {
+                config.host = args.text(&flag)?;
+                explicit_host = true;
+            }
+            "--lan" => {
+                flag.switch()?;
+                config.lan = true;
+            }
             "--port" => {
                 let port = integer(&args.text(&flag)?, name, false)?;
                 config.port =
@@ -248,6 +256,9 @@ pub(super) fn parse(mut args: Args, command: Command) -> Result<Action, String> 
     config.model = model.unwrap_or_default();
     if !explicit_api {
         config.api = default_api_for_client(&config.client).into();
+    }
+    if config.lan && !explicit_host {
+        config.host = "0.0.0.0".into();
     }
     if config.kv_cache != "f16" && config.flash != "on" {
         return Err("quantized KV cache requires --flash on (or --flash-attn on)".into());

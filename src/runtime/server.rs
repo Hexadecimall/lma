@@ -48,6 +48,9 @@ pub(super) struct AppState {
 /// Serve one local GGUF in-process. Loading and inference run off the async executor.
 pub async fn run(config: ServeConfig) -> Result<(), String> {
     validate_hosting(&config)?;
+    if config.lan {
+        super::lan::validate_lan_bind_host(&config.host)?;
+    }
     if config
         .api_key
         .as_ref()
@@ -60,14 +63,32 @@ pub async fn run(config: ServeConfig) -> Result<(), String> {
         .map_err(|error| format!("cannot bind {}:{}: {error}", config.host, config.port))?;
     let address = listener.local_addr().map_err(|error| error.to_string())?;
     let host_label = config.host.clone();
+    let lan_only = config.lan;
     let settings = super::clients::setup(&config, address);
     let (app, host) = super::hosting::Host::new(config).await?;
+    let app = if lan_only {
+        super::lan::guard(app)
+    } else {
+        app
+    };
     let _registration = super::server_ctl::ServerRegistration::register(address, &host_label);
     eprintln!("lma listening on http://{address}");
+    if lan_only {
+        eprintln!("{}", super::lan::startup_banner(address.port(), address.ip()));
+    }
     eprintln!("{settings}");
-    let result = axum::serve(listener, app)
+    let result = if lan_only {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
         .with_graceful_shutdown(super::server_ctl::shutdown_signal())
-        .await;
+        .await
+    } else {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(super::server_ctl::shutdown_signal())
+            .await
+    };
     drop(_registration);
     let shutdown = host.shutdown().await;
     result.map_err(|error| format!("HTTP server failed: {error}"))?;

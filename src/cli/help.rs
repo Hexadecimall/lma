@@ -472,6 +472,7 @@ HTTP & CONNECTION PRESETS
                         Explicit -a wins in either argument order.
       -ht HOST       Bind address (default: 127.0.0.1)
       -pt PORT       Port (default: 8080)
+      -l             Open to your local network (LAN-only; binds 0.0.0.0, blocks public/WWW & proxied peers, prints LAN & .local URLs)
       -ay KEY     Require API authentication (see advanced HTTP help)
 
 OTHER
@@ -487,7 +488,7 @@ NSS-ONLY LONG-FORM OPTIONS
   --ctx-size, --threads, --batch-size, --ubatch-size, --flash-attn,
   --prompt-cache, --no-prompt-cache, --kv-cache, --memory-fallback,
   --expert-cache-mib,
-  --host, --port, --api, --client, --api-key, --dry-run, --help, --help-all
+  --host, --port, --lan, --api, --client, --api-key, --dry-run, --help, --help-all
   Example: lma nss serve --path model.gguf --ctx-size 8192
   NSS preserves legacy long commands and option aliases. Root accepts only
   canonical short spellings; root -- cannot enable long options.

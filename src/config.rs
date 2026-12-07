@@ -56,6 +56,8 @@ pub struct ServeConfig {
     pub expert_cache_mib: u32,
     pub host: String,
     pub port: u16,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub lan: bool,
     pub api: String,
     pub client: String,
     // CLI presentation only; never part of an HTTP/configuration payload.
@@ -120,6 +122,7 @@ impl Default for ServeConfig {
             expert_cache_mib: 0,
             host: "127.0.0.1".into(),
             port: 8080,
+            lan: false,
             api: "all".into(),
             client: "default".into(),
             client_json: false,
