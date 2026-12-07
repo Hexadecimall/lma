@@ -1,4 +1,5 @@
 mod acp;
+mod audio_api;
 mod chat;
 pub mod clients;
 mod compat;

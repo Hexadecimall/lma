@@ -6,7 +6,7 @@ use std::{io::Read, path::Path};
 use tokenizers::Tokenizer;
 
 #[path = "mel.rs"]
-mod mel;
+pub(super) mod mel;
 
 const MAX_WEIGHTS_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 

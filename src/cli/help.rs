@@ -382,6 +382,7 @@ MODEL & SPEED
   -pr PATH      Vision projector GGUF
                         Overrides the projector discovered in an Ollama store
   -dl NAME|FILE Draft model for lossless speculative decoding (same vocab family)
+  -st DIR|ALIAS Warm STT model for POST /v1/audio/transcriptions (e.g. `nemotron` or ONNX/Whisper dir)
       -ce NAME
                         auto (default), native, plain, or a built-in format
                         Examples: chatml, llama3, gemma, gemma4, phi3, mistral-v7
@@ -488,7 +489,7 @@ NSS-ONLY LONG-FORM OPTIONS
   --ctx-size, --threads, --batch-size, --ubatch-size, --flash-attn,
   --prompt-cache, --no-prompt-cache, --kv-cache, --memory-fallback,
   --expert-cache-mib,
-  --host, --port, --lan, --api, --client, --api-key, --dry-run, --help, --help-all
+  --host, --port, --lan, --stt, --api, --client, --api-key, --dry-run, --help, --help-all
   Example: lma nss serve --path model.gguf --ctx-size 8192
   NSS preserves legacy long commands and option aliases. Root accepts only
   canonical short spellings; root -- cannot enable long options.

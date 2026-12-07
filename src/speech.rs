@@ -1,34 +1,176 @@
-//! Local, in-process Whisper transcription, independent of the llama worker.
+//! Local, in-process speech-to-text (ONNX RNN-T streaming ASR such as VS Code's
+//! Nemotron-Speech-Streaming-En-0.6B, ONNX Whisper, and Candle Whisper safetensors).
 //!
-//! `model` is a Hugging Face/Candle Whisper directory containing `config.json`,
-//! `tokenizer.json`, and a single `model.safetensors` (not whisper.cpp GGML/GGUF).
 //! Inference never downloads models; model installation is separate from speech.
-//! `threads` limits spectral preprocessing workers; Candle
-//! 0.11 controls inference threads through its process-wide pool/RAYON_NUM_THREADS.
-//! Segments are audio chunk boundaries (up to 30 seconds), not word alignment.
+//! Segments are encoder/audio chunk boundaries, not word-level alignment.
 
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 
-/// Check the directory/asset layout without loading weights or downloading anything.
-pub fn validate_model_directory(directory: &Path) -> Result<(), String> {
-    if !directory.is_dir() {
-        return Err("Choose a local Hugging Face Whisper directory containing config.json, tokenizer.json, and model.safetensors (not a GGML/GGUF file).".into());
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SttModelKind {
+    OnnxRnnt,
+    OnnxWhisper,
+    CandleWhisper,
+}
+
+/// Resolve shortcuts (`nemotron` / `vscode`) or parent folders (such as VS Code's
+/// `chatDictationModels`) down to the concrete model directory and detect its format.
+pub fn resolve_model_directory(input: &Path) -> Result<(PathBuf, &'static str), String> {
+    let (dir, kind) = resolve_model_inner(input)?;
+    let label = match kind {
+        SttModelKind::OnnxRnnt => "onnx-rnnt",
+        SttModelKind::OnnxWhisper => "onnx-whisper",
+        SttModelKind::CandleWhisper => "whisper-safetensors",
+    };
+    Ok((dir, label))
+}
+
+fn resolve_model_inner(input: &Path) -> Result<(PathBuf, SttModelKind), String> {
+    if let Some(alias) = input.to_str()
+        && matches!(alias.to_ascii_lowercase().as_str(), "nemotron" | "vscode" | "vscode-stt")
+    {
+        for root in vscode_dictation_roots() {
+            if let Some(found) = scan_for_stt_dir(&root, 4) {
+                return Ok(found);
+            }
+        }
+        return Err(
+            "VS Code dictation model (nemotron-speech-streaming) not found under chatDictationModels; pass -m DIR with the model directory".into(),
+        );
     }
-    for (name, limit) in [
-        ("config.json", 1024 * 1024),
-        ("tokenizer.json", 32 * 1024 * 1024),
-        ("model.safetensors", 4u64 * 1024 * 1024 * 1024),
-    ] {
-        let file = crate::local_file::open_regular(&directory.join(name))?;
-        let length = file.metadata().map_err(|e| e.to_string())?.len();
-        if length == 0 || length > limit {
-            return Err(format!(
-                "Whisper {name} must be nonempty and at most {limit} bytes"
-            ));
+    if let Some(kind) = detect_model_kind(input) {
+        return Ok((input.to_path_buf(), kind));
+    }
+    if input.is_dir()
+        && let Some(found) = scan_for_stt_dir(input, 3)
+    {
+        return Ok(found);
+    }
+    Err(format!(
+        "STT model {} must be a local ONNX RNN-T directory (genai_config.json / encoder.onnx + decoder.onnx + joint.onnx), ONNX Whisper directory, or Hugging Face Whisper safetensors directory (config.json, tokenizer.json, model.safetensors)",
+        input.display()
+    ))
+}
+
+fn detect_model_kind(directory: &Path) -> Option<SttModelKind> {
+    if !directory.is_dir() {
+        return None;
+    }
+    if directory.join("genai_config.json").is_file()
+        || (directory.join("encoder.onnx").is_file()
+            && directory.join("decoder.onnx").is_file()
+            && directory.join("joint.onnx").is_file())
+    {
+        return Some(SttModelKind::OnnxRnnt);
+    }
+    #[cfg(feature = "speech")]
+    if onnx_whisper::find_whisper_onnx_files(directory).is_some()
+        && directory.join("config.json").is_file()
+        && directory.join("tokenizer.json").is_file()
+    {
+        return Some(SttModelKind::OnnxWhisper);
+    }
+    if directory.join("model.safetensors").is_file()
+        && directory.join("config.json").is_file()
+        && directory.join("tokenizer.json").is_file()
+    {
+        return Some(SttModelKind::CandleWhisper);
+    }
+    None
+}
+
+fn scan_for_stt_dir(root: &Path, depth: usize) -> Option<(PathBuf, SttModelKind)> {
+    if !root.is_dir() {
+        return None;
+    }
+    if let Some(kind) = detect_model_kind(root) {
+        return Some((root.to_path_buf(), kind));
+    }
+    if depth == 0 {
+        return None;
+    }
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return None;
+    };
+    let mut subdirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    // Prefer highest version folder (e.g. v3 over v2) deterministically.
+    subdirs.sort();
+    subdirs.reverse();
+    for dir in subdirs {
+        if let Some(found) = scan_for_stt_dir(&dir, depth - 1) {
+            return Some(found);
         }
     }
-    Ok(())
+    None
+}
+
+fn vscode_dictation_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    #[cfg(target_os = "macos")]
+    if let Ok(home) = crate::models::storage::home_dir() {
+        for app in ["Code", "Code - Insiders"] {
+            roots.push(
+                home.join("Library/Application Support")
+                    .join(app)
+                    .join("chatDictationModels"),
+            );
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if let Ok(home) = crate::models::storage::home_dir() {
+        for app in ["Code", "Code - Insiders"] {
+            roots.push(home.join(".config").join(app).join("chatDictationModels"));
+        }
+    }
+    #[cfg(windows)]
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        for app in ["Code", "Code - Insiders"] {
+            roots.push(
+                PathBuf::from(&appdata)
+                    .join(app)
+                    .join("chatDictationModels"),
+            );
+        }
+    }
+    roots
+}
+
+/// Check the directory/asset layout without loading weights or downloading anything.
+pub fn validate_model_directory(directory: &Path) -> Result<(), String> {
+    let (dir, kind) = resolve_model_inner(directory)?;
+    match kind {
+        SttModelKind::CandleWhisper => {
+            for (name, limit) in [
+                ("config.json", 1024 * 1024),
+                ("tokenizer.json", 32 * 1024 * 1024),
+                ("model.safetensors", 4u64 * 1024 * 1024 * 1024),
+            ] {
+                let file = crate::local_file::open_regular(&dir.join(name))?;
+                let length = file.metadata().map_err(|e| e.to_string())?.len();
+                if length == 0 || length > limit {
+                    return Err(format!(
+                        "Whisper {name} must be nonempty and at most {limit} bytes"
+                    ));
+                }
+            }
+            Ok(())
+        }
+        SttModelKind::OnnxRnnt => {
+            if !dir.join("vocab.txt").is_file() && !dir.join("tokens.txt").is_file() {
+                return Err(format!(
+                    "ONNX RNN-T model {} is missing vocab.txt or tokens.txt",
+                    dir.display()
+                ));
+            }
+            Ok(())
+        }
+        SttModelKind::OnnxWhisper => Ok(()),
+    }
 }
 
 pub const SAMPLE_RATE: usize = 16_000;
@@ -129,19 +271,105 @@ fn validate_settings(language: Option<&str>, threads: usize, gpu: bool) -> Resul
 
 const LANGUAGES: &str = "en zh de es ru ko fr ja pt tr pl ca nl ar sv it id hi fi vi he uk el ms cs ro da hu ta no th ur hr bg lt la mi ml cy sk te fa lv bn sr az sl kn et mk br eu is hy ne mn bs kk sq sw gl mr pa si km sn yo so af oc ka be tg sd gu am yi lo uz fo ht ps tk nn mt sa lb my bo tl mg as tt haw ln ha ba jw su yue";
 
+/// Persistent, warm STT engine kept loaded in memory by `lma s -st DIR` so
+/// `/v1/audio/transcriptions` runs with zero model-reload overhead per utterance.
+#[cfg(feature = "speech")]
+pub struct SttEngine {
+    inner: SttEngineInner,
+    pub model_name: String,
+    pub kind_label: &'static str,
+}
+
+#[cfg(feature = "speech")]
+enum SttEngineInner {
+    OnnxRnnt(onnx_rnnt::OnnxRnntEngine),
+    OnnxWhisper(onnx_whisper::OnnxWhisperEngine),
+    CandleWhisper {
+        directory: PathBuf,
+        threads: usize,
+        gpu: bool,
+    },
+}
+
+#[cfg(feature = "speech")]
+impl SttEngine {
+    pub fn load(model: &Path, threads: usize, gpu: bool) -> Result<Self, String> {
+        let (dir, kind) = resolve_model_inner(model)?;
+        let model_name = dir
+            .file_name()
+            .and_then(|n| {
+                let s = n.to_string_lossy();
+                if s.starts_with('v') && s[1..].chars().all(|c| c.is_ascii_digit()) {
+                    dir.parent().and_then(|p| p.file_name())
+                } else {
+                    Some(n)
+                }
+            })
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| model.display().to_string());
+
+        let (inner, kind_label) = match kind {
+            SttModelKind::OnnxRnnt => (
+                SttEngineInner::OnnxRnnt(onnx_rnnt::OnnxRnntEngine::load(&dir, threads, gpu)?),
+                "onnx-rnnt",
+            ),
+            SttModelKind::OnnxWhisper => (
+                SttEngineInner::OnnxWhisper(onnx_whisper::OnnxWhisperEngine::load(
+                    &dir, threads, gpu,
+                )?),
+                "onnx-whisper",
+            ),
+            SttModelKind::CandleWhisper => (
+                SttEngineInner::CandleWhisper {
+                    directory: dir,
+                    threads,
+                    gpu,
+                },
+                "whisper-safetensors",
+            ),
+        };
+        Ok(Self {
+            inner,
+            model_name,
+            kind_label,
+        })
+    }
+
+    pub fn transcribe_samples(
+        &self,
+        samples: &[f32],
+        language: Option<&str>,
+    ) -> Result<Transcript, String> {
+        validate_samples(samples, MAX_AUDIO_SECONDS)?;
+        match &self.inner {
+            SttEngineInner::OnnxRnnt(engine) => engine.transcribe(samples, language),
+            SttEngineInner::OnnxWhisper(engine) => engine.transcribe(samples, language),
+            SttEngineInner::CandleWhisper {
+                directory,
+                threads,
+                gpu,
+            } => backend::transcribe(directory, samples, language, *threads, *gpu),
+        }
+    }
+
+    pub fn transcribe_wav_bytes(
+        &self,
+        wav_bytes: &[u8],
+        language: Option<&str>,
+    ) -> Result<Transcript, String> {
+        let samples = audio::read_wav_bytes(wav_bytes)?;
+        self.transcribe_samples(&samples, language)
+    }
+}
+
 /// Transcribe a bounded local PCM16/float32 WAV (mono or stereo, <=30 minutes).
 pub fn transcribe(options: TranscriptionOptions) -> Result<Transcript, String> {
     validate_options(&options)?;
     #[cfg(feature = "speech")]
     {
         let samples = audio::read_wav(&options.audio)?;
-        backend::transcribe(
-            &options.model,
-            &samples,
-            options.language.as_deref(),
-            options.threads,
-            options.gpu,
-        )
+        let engine = SttEngine::load(&options.model, options.threads, options.gpu)?;
+        engine.transcribe_samples(&samples, options.language.as_deref())
     }
     #[cfg(not(feature = "speech"))]
     Err("speech support is disabled; rebuild with --features speech".into())
@@ -161,7 +389,8 @@ pub fn transcribe_samples(
     validate_samples(samples, MAX_DICTATION_SECONDS)?;
     #[cfg(feature = "speech")]
     {
-        backend::transcribe(model, samples, language, threads, gpu)
+        let engine = SttEngine::load(model, threads, gpu)?;
+        engine.transcribe_samples(samples, language)
     }
     #[cfg(not(feature = "speech"))]
     {
@@ -189,6 +418,15 @@ mod audio;
 #[cfg(feature = "speech")]
 #[path = "speech/backend.rs"]
 mod backend;
+#[cfg(feature = "speech")]
+#[path = "speech/ort.rs"]
+mod ort;
+#[cfg(feature = "speech")]
+#[path = "speech/onnx_rnnt.rs"]
+mod onnx_rnnt;
+#[cfg(feature = "speech")]
+#[path = "speech/onnx_whisper.rs"]
+mod onnx_whisper;
 
 #[cfg(test)]
 mod tests {

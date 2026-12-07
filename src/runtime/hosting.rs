@@ -46,6 +46,7 @@ struct Loaded {
 pub(super) struct Host {
     base: ServeConfig,
     loaded: Arc<RwLock<Option<Loaded>>>,
+    stt_label: Option<String>,
     operations: Arc<Mutex<()>>,
     epoch: Arc<AtomicU64>,
 }
@@ -142,6 +143,7 @@ fn same_resident(left: &ServeConfig, right: &ServeConfig) -> bool {
         ollama_dir,
         projector,
         draft_model,
+        stt_model: _,
         chat_template,
         // Terminal display/request policy does not change resident model state.
         chat_tokens: _,
@@ -246,9 +248,11 @@ impl Host {
             };
             (config, Some(loaded))
         };
+        let (audio_router, stt_label) = super::audio_api::build_router(&config).await?;
         let host = Self {
             base: config,
             loaded: Arc::new(RwLock::new(loaded)),
+            stt_label,
             operations: Arc::new(Mutex::new(())),
             epoch: Arc::new(AtomicU64::new(0)),
         };
@@ -260,7 +264,10 @@ impl Host {
                 .route("/style.css", get(super::web::style))
                 .merge(super::openai_files::router(&host.base));
         }
-        let app = app.fallback(dispatch).with_state(host.clone());
+        let mut app = app.fallback(dispatch).with_state(host.clone());
+        if matches!(host.base.api.as_str(), "all" | "openai") {
+            app = app.merge(audio_router);
+        }
         let app = super::web::editor_access(app, &host.base.host)?;
         Ok((app, host))
     }
@@ -712,7 +719,10 @@ async fn handle(host: Host, request: Request) -> Result<Response, ApiError> {
             }
             "/api/ps" => {
                 let loaded = host.loaded.read().await;
-                let models: Vec<Value> = loaded.iter().map(|m| json!({"name":m.config.model_id.clone().unwrap_or_else(||m.config.model.file_name().unwrap_or_default().to_string_lossy().into_owned()),"context_length":m.config.context})).collect();
+                let mut models: Vec<Value> = loaded.iter().map(|m| json!({"name":m.config.model_id.clone().unwrap_or_else(||m.config.model.file_name().unwrap_or_default().to_string_lossy().into_owned()),"context_length":m.config.context})).collect();
+                if let Some(stt) = &host.stt_label {
+                    models.push(json!({"name": format!("stt:{stt}")}));
+                }
                 return Ok(Json(json!({"models":models})).into_response());
             }
             _ => {

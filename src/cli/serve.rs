@@ -52,7 +52,7 @@ pub(super) fn parse(mut args: Args, command: Command) -> Result<Action, String> 
         if command == Command::Acp
             && matches!(
                 name,
-                "--host" | "--port" | "--lan" | "--api" | "--client" | "--api-key" | "--interactive"
+                "--host" | "--port" | "--lan" | "--stt" | "--api" | "--client" | "--api-key" | "--interactive"
             )
         {
             return Err(format!("{name} is not used by the stdio ACP agent"));
@@ -130,6 +130,9 @@ pub(super) fn parse(mut args: Args, command: Command) -> Result<Action, String> 
             }
             "--draft-model" => {
                 config.draft_model = Some(PathBuf::from(args.value(&flag)?))
+            }
+            "--stt" => {
+                config.stt_model = Some(PathBuf::from(args.value(&flag)?))
             }
             "--chat-template" => {
                 config.chat_template = args.text(&flag)?;

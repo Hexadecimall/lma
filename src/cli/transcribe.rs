@@ -9,19 +9,20 @@ use crate::{
     speech::{self, TranscribeConfig},
 };
 
-pub const HELP: &str = "lma t — local, in-process Whisper speech recognition
+pub const HELP: &str = "lma t — local, in-process speech recognition (ONNX RNN-T, ONNX Whisper, Whisper safetensors)
 
 USAGE
   lma t -m DIR [OPTIONS] AUDIO.wav
-  lma t -m DIR -a AUDIO.wav -l en -t 2 -g off -j -d
-  lma nss transcribe --model DIR --audio AUDIO.wav --language en --threads 2 --gpu off --json --dry-run
+  lma t -m nemotron AUDIO.wav
+  lma t -m DIR -a AUDIO.wav -l en -t 4 -g on -j -d
+  lma nss transcribe --model DIR --audio AUDIO.wav --language en --threads 4 --gpu on --json --dry-run
 
 ROOT OPTIONS (canonical short flags only)
-  -m DIR          Local Hugging Face Whisper model directory (required)
+  -m DIR|ALIAS    Local STT model directory, or `nemotron` / `vscode` for VS Code's dictation model
   -a WAV          Input WAV, alternatively one positional WAV path
-  -l CODE         Whisper language code (en, fr, zh, ...), or auto (default)
-  -t N            Spectral preprocessing workers, 1..256 (default: up to 8)
-  -g on|off       GPU only when compiled for Metal/macOS or CUDA; otherwise CPU
+  -l CODE         Language code (en, fr, zh, ...), or auto (default)
+  -t N            Inference / preprocessing threads, 1..256 (default: up to 8)
+  -g on|off       GPU/CoreML acceleration when available; otherwise CPU
   -j              Print text, language, and segments (or the dry-run plan) as JSON
   -d              Print the plan without opening audio or loading any model
   -h              Show this help
@@ -32,11 +33,17 @@ NSS OPTIONS
   Only NSS accepts -- as an option terminator: lma nss transcribe -m DIR -- -audio.wav
   Long flags and bare -- are not supported at root; use lma h t or lma nss help transcribe.
 
-MODEL
-  DIR must contain config.json, tokenizer.json, and model.safetensors from a
-  compatible Hugging Face Whisper model, e.g. openai/whisper-tiny or tiny.en.
-  Only local, single-file safetensors weights up to 4 GiB are accepted.
-  whisper.cpp GGML/GGUF models are not compatible. Nothing is downloaded.
+MODEL FORMATS
+  1. ONNX RNN-T streaming ASR (e.g. VS Code's nemotron-speech-streaming-en-0.6b,
+     Parakeet-RNNT, Sherpa-ONNX): directory containing genai_config.json or
+     encoder.onnx + decoder.onnx + joint.onnx + vocab.txt/tokens.txt.
+     Use `-m nemotron` to auto-locate VS Code's chatDictationModels.
+  2. ONNX Whisper (Hugging Face Optimum / onnx-community/whisper-*): directory
+     containing encoder_model*.onnx, decoder_model*.onnx, config.json, tokenizer.json.
+  3. Candle Whisper safetensors: directory containing config.json, tokenizer.json,
+     and model.safetensors.
+  For warm zero-reload HTTP STT, pass `-st DIR` (or `-st nemotron`) to `lma s`
+  and POST audio to /v1/audio/transcriptions. Nothing is downloaded automatically.
 
 AUDIO AND OUTPUT
   PCM16 or float32 WAV, mono/stereo, 8–192 kHz; native band-limited resampling

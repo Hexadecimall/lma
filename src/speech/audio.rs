@@ -20,12 +20,26 @@ pub(super) fn read_wav(path: &Path) -> Result<Vec<f32>, String> {
         return Err("audio must be a regular WAV file no larger than 512 MiB".into());
     }
     // Bound reads as well as metadata, including skipped RIFF chunks and growing files.
-    let mut reader = WavReader::new(BufReader::new(file).take(MAX_WAV_BYTES)).map_err(|e| {
+    let reader = WavReader::new(BufReader::new(file).take(MAX_WAV_BYTES)).map_err(|e| {
         format!(
             "invalid WAV {}: {e}; expected PCM16 or float32 WAV",
             path.display()
         )
     })?;
+    decode_wav_reader(reader)
+        .map_err(|e| format!("cannot decode WAV {}: {e}", path.display()))
+}
+
+pub(super) fn read_wav_bytes(bytes: &[u8]) -> Result<Vec<f32>, String> {
+    if bytes.is_empty() || bytes.len() as u64 > MAX_WAV_BYTES {
+        return Err("audio must be a non-empty WAV payload no larger than 512 MiB".into());
+    }
+    let reader = WavReader::new(std::io::Cursor::new(bytes))
+        .map_err(|e| format!("invalid WAV payload: {e}; expected PCM16 or float32 WAV"))?;
+    decode_wav_reader(reader)
+}
+
+fn decode_wav_reader<R: Read>(mut reader: WavReader<R>) -> Result<Vec<f32>, String> {
     let spec = reader.spec();
     if !matches!(spec.channels, 1 | 2) {
         return Err("WAV must contain one or two channels".into());
@@ -40,7 +54,7 @@ pub(super) fn read_wav(path: &Path) -> Result<Vec<f32>, String> {
     if frames == 0 || frames > spec.sample_rate as usize * MAX_AUDIO_SECONDS {
         return Err("WAV must contain audio and be no longer than 30 minutes".into());
     }
-    let result = match (spec.sample_format, spec.bits_per_sample) {
+    match (spec.sample_format, spec.bits_per_sample) {
         (SampleFormat::Int, 16) => decode(
             reader
                 .samples::<i16>()
@@ -58,8 +72,7 @@ pub(super) fn read_wav(path: &Path) -> Result<Vec<f32>, String> {
             spec.sample_rate,
         ),
         _ => Err("unsupported WAV encoding; use uncompressed PCM16 or IEEE float32".into()),
-    };
-    result.map_err(|e| format!("cannot decode WAV {}: {e}", path.display()))
+    }
 }
 
 fn decode(

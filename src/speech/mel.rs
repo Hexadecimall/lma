@@ -5,7 +5,7 @@ use rustfft::{FftPlanner, num_complex::Complex32};
 
 const BINS: usize = N_FFT / 2 + 1;
 
-pub(super) fn filters(mels: usize) -> Vec<f32> {
+pub(crate) fn filters(mels: usize) -> Vec<f32> {
     fn hz_to_mel(hz: f64) -> f64 {
         if hz < 1000.0 {
             hz / (200.0 / 3.0)
@@ -39,7 +39,7 @@ pub(super) fn filters(mels: usize) -> Vec<f32> {
     weights
 }
 
-pub(super) fn spectrogram(
+pub(crate) fn spectrogram(
     samples: &[f32],
     filters: &[f32],
     mels: usize,

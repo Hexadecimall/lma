@@ -200,6 +200,7 @@ fn short_flags(command: Command) -> &'static [(&'static str, &'static str, bool)
             ("-f", "--flash-attn", true),
             ("-pr", "--projector", true),
             ("-dl", "--draft-model", true),
+            ("-st", "--stt", true),
             ("-ce", "--chat-template", true),
             ("-pe", "--prompt-cache", false),
             ("-n", "--no-prompt-cache", false),

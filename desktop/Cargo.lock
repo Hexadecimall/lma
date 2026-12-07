@@ -2850,6 +2850,7 @@ dependencies = [
  "http-body-util",
  "image",
  "libc",
+ "libloading 0.8.9",
  "llama-cpp-2",
  "llama-cpp-sys-2",
  "multer",
