@@ -2837,7 +2837,7 @@ dependencies = [
 
 [[package]]
 name = "lma"
-version = "0.3.9"
+version = "0.3.10"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2849,6 +2849,7 @@ dependencies = [
  "hound",
  "http-body-util",
  "image",
+ "libc",
  "llama-cpp-2",
  "llama-cpp-sys-2",
  "multer",
@@ -2874,7 +2875,7 @@ dependencies = [
 
 [[package]]
 name = "lma-desktop"
-version = "0.3.9"
+version = "0.3.10"
 dependencies = [
  "base64 0.22.1",
  "lma",

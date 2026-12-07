@@ -511,7 +511,11 @@ fn main() {
 
     let static_crt = env::var("LLAMA_STATIC_CRT")
         .map(|v| v == "1")
-        .unwrap_or(false);
+        .unwrap_or_else(|_| {
+            env::var("CARGO_CFG_TARGET_FEATURE")
+                .map(|features| features.split(',').any(|f| f == "crt-static"))
+                .unwrap_or(false)
+        });
 
     println!("cargo:rerun-if-env-changed=LLAMA_LIB_PROFILE");
     println!("cargo:rerun-if-env-changed=LLAMA_BUILD_SHARED_LIBS");
@@ -926,6 +930,19 @@ fn main() {
     }
 
     config.static_crt(static_crt);
+    if matches!(target_os, TargetOs::Windows(WindowsVariant::Msvc)) {
+        // CMake 3.15+ (CMP0091=NEW, enabled by llama.cpp's 3.14...3.28 minimum)
+        // ignores /MT in CMAKE_C(XX)_FLAGS unless CMAKE_MSVC_RUNTIME_LIBRARY is set.
+        config.define("CMAKE_POLICY_DEFAULT_CMP0091", "NEW");
+        config.define(
+            "CMAKE_MSVC_RUNTIME_LIBRARY",
+            if static_crt {
+                "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+            } else {
+                "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL"
+            },
+        );
+    }
 
     if matches!(target_os, TargetOs::Android) {
         if cfg!(feature = "shared-stdcxx") && cfg!(feature = "static-stdcxx") {
