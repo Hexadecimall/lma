@@ -11,7 +11,10 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::config::ServerControlConfig;
+use crate::{
+    config::{PsConfig, ServerControlConfig},
+    terminal_style::{TerminalStyle, safe},
+};
 
 const SERVERS_SUBDIR: &str = "servers";
 const GRACEFUL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -322,6 +325,327 @@ fn emit_output(
         print!("{}", human());
     }
     Ok(())
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct PsLoadedModel {
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context_length: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct PsEntry {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pid: Option<u32>,
+    host: String,
+    port: u16,
+    status: String,
+    models: Vec<PsLoadedModel>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rss_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    uptime: Option<String>,
+}
+
+pub fn run_ps(config: PsConfig, json_out: bool) -> Result<(), String> {
+    if let Some(host) = config.host.as_deref()
+        && !matches!(host, "127.0.0.1" | "localhost" | "::1")
+    {
+        return Err("ps requires a loopback host; no remote host is contacted".into());
+    }
+
+    let discovered = discover_servers();
+    let targets: Vec<(Option<u32>, String, u16)> = if config.host.is_some() || config.port.is_some()
+    {
+        let port = config.port.unwrap_or(8080);
+        let host = config.host.clone().unwrap_or_else(|| "127.0.0.1".into());
+        let matched = discovered.iter().find(|s| s.port == port);
+        vec![(
+            matched.map(|s| s.pid),
+            matched
+                .filter(|_| config.host.is_none())
+                .map(|s| s.host.clone())
+                .unwrap_or(host),
+            port,
+        )]
+    } else {
+        discovered
+            .iter()
+            .map(|s| (Some(s.pid), s.host.clone(), s.port))
+            .collect()
+    };
+
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_millis(1200))
+        .timeout(Duration::from_millis(2000))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let mut entries = Vec::with_capacity(targets.len());
+    let explicit_target = config.host.is_some() || config.port.is_some();
+    for (pid, host, port) in targets {
+        let (status, models, reachable) =
+            probe_server_models(&client, &host, port, config.api_key.as_deref());
+        if explicit_target && pid.is_none() && !reachable {
+            return Err(format!(
+                "no running lma server responded at {host}:{port}"
+            ));
+        }
+        let (rss_bytes, uptime) = pid.map(process_stats).unwrap_or((None, None));
+        entries.push(PsEntry {
+            pid,
+            host,
+            port,
+            status,
+            models,
+            rss_bytes,
+            uptime,
+        });
+    }
+
+    let payload = json!({ "servers": entries });
+    emit_output(&payload, json_out, || format_ps_table(&entries))
+}
+
+fn probe_server_models(
+    client: &reqwest::blocking::Client,
+    host: &str,
+    port: u16,
+    api_key: Option<&str>,
+) -> (String, Vec<PsLoadedModel>, bool) {
+    let connect = probe_connect_host(host);
+    let authority = if connect.contains(':') && !connect.starts_with('[') {
+        format!("[{connect}]:{port}")
+    } else {
+        format!("{connect}:{port}")
+    };
+
+    let mut req = client.get(format!("http://{authority}/api/ps"));
+    if let Some(key) = api_key {
+        req = req.bearer_auth(key);
+    }
+    match req.send() {
+        Ok(resp) if resp.status().is_success() => {
+            if let Ok(value) = resp.json::<serde_json::Value>() {
+                let models: Vec<PsLoadedModel> = value
+                    .get("models")
+                    .and_then(serde_json::Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|m| {
+                        let name = m
+                            .get("name")
+                            .or_else(|| m.get("model"))
+                            .and_then(serde_json::Value::as_str)?
+                            .to_string();
+                        let context_length = m
+                            .get("context_length")
+                            .and_then(serde_json::Value::as_u64);
+                        Some(PsLoadedModel {
+                            name,
+                            context_length,
+                        })
+                    })
+                    .collect();
+                let status = if models.is_empty() { "idle" } else { "loaded" };
+                return (status.into(), models, true);
+            }
+            return ("running".into(), Vec::new(), true);
+        }
+        Ok(resp) => {
+            let auth_required = resp.status() == reqwest::StatusCode::UNAUTHORIZED;
+            // Fallback to /health (always unauthenticated and available on every API profile).
+            if let Ok(health) = client.get(format!("http://{authority}/health")).send()
+                && health.status().is_success()
+                && let Ok(val) = health.json::<serde_json::Value>()
+            {
+                let loaded = val.get("loaded").and_then(serde_json::Value::as_bool);
+                let status = match (loaded, auth_required) {
+                    (Some(true), true) => "loaded (auth)",
+                    (Some(true), false) => "loaded",
+                    (Some(false), _) => "idle",
+                    (None, true) => "auth required",
+                    (None, false) => "running",
+                };
+                return (status.into(), Vec::new(), true);
+            }
+            let status = if auth_required {
+                "auth required"
+            } else {
+                "running"
+            };
+            return (status.into(), Vec::new(), true);
+        }
+        Err(_) => {}
+    }
+
+    if let Ok(health) = client.get(format!("http://{authority}/health")).send()
+        && health.status().is_success()
+    {
+        return ("running".into(), Vec::new(), true);
+    }
+    ("starting".into(), Vec::new(), false)
+}
+
+#[cfg(unix)]
+fn process_stats(pid: u32) -> (Option<u64>, Option<String>) {
+    let Ok(output) = Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "rss=,etime="])
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return (None, None);
+    };
+    if !output.status.success() {
+        return (None, None);
+    }
+    let line = String::from_utf8_lossy(&output.stdout);
+    let mut parts = line.split_whitespace();
+    let rss = parts
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .map(|kb| kb.saturating_mul(1024));
+    let uptime = parts.next().map(format_etime);
+    (rss, uptime)
+}
+
+#[cfg(not(unix))]
+fn process_stats(_pid: u32) -> (Option<u64>, Option<String>) {
+    (None, None)
+}
+
+pub(crate) fn format_etime(raw: &str) -> String {
+    let raw = raw.trim();
+    let (days, rest) = match raw.split_once('-') {
+        Some((d, r)) => (d.parse::<u64>().unwrap_or(0), r),
+        None => (0, raw),
+    };
+    let nums: Vec<u64> = rest
+        .split(':')
+        .filter_map(|p| p.parse::<u64>().ok())
+        .collect();
+    let (hours, mins, secs) = match nums.as_slice() {
+        [h, m, s] => (*h, *m, *s),
+        [m, s] => (0, *m, *s),
+        _ => return raw.to_string(),
+    };
+    if days > 0 {
+        format!("{days}d {hours}h")
+    } else if hours > 0 {
+        format!("{hours}h {mins:02}m")
+    } else if mins > 0 {
+        format!("{mins}m {secs:02}s")
+    } else {
+        format!("{secs}s")
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    if bytes < 1024 * 1024 {
+        format!("{:.0} KiB", bytes as f64 / 1024.0)
+    } else if bytes < 1024 * 1024 * 1024 {
+        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.1} GiB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
+fn format_ps_table(entries: &[PsEntry]) -> String {
+    if entries.is_empty() {
+        return "No running lma servers.\n".into();
+    }
+    let style = TerminalStyle::stdout();
+    let mut rows: Vec<[String; 7]> = Vec::new();
+    for entry in entries {
+        let pid_str = entry
+            .pid
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| "-".into());
+        let addr = format!("{}:{}", safe(&entry.host), entry.port);
+        let mem = entry
+            .rss_bytes
+            .map(format_bytes)
+            .unwrap_or_else(|| "-".into());
+        let up = entry
+            .uptime
+            .as_deref()
+            .map(safe)
+            .unwrap_or_else(|| "-".into());
+        let status = safe(&entry.status);
+        if entry.models.is_empty() {
+            let model_label = if entry.status == "idle" {
+                "(idle)".into()
+            } else {
+                "-".into()
+            };
+            rows.push([model_label, pid_str, addr, "-".into(), mem, up, status]);
+        } else {
+            for model in &entry.models {
+                let ctx = model
+                    .context_length
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "-".into());
+                rows.push([
+                    safe(&model.name),
+                    pid_str.clone(),
+                    addr.clone(),
+                    ctx,
+                    mem.clone(),
+                    up.clone(),
+                    status.clone(),
+                ]);
+            }
+        }
+    }
+
+    let headers = ["NAME", "PID", "ADDRESS", "CONTEXT", "MEMORY", "UPTIME", "STATUS"];
+    let mut widths = headers.map(str::len);
+    for row in &rows {
+        for (i, cell) in row.iter().enumerate() {
+            widths[i] = widths[i].max(cell.len());
+        }
+    }
+
+    let mut out = String::new();
+    let header_line = format!(
+        "{:<w0$}  {:>w1$}  {:<w2$}  {:>w3$}  {:>w4$}  {:>w5$}  {}",
+        headers[0],
+        headers[1],
+        headers[2],
+        headers[3],
+        headers[4],
+        headers[5],
+        headers[6],
+        w0 = widths[0],
+        w1 = widths[1],
+        w2 = widths[2],
+        w3 = widths[3],
+        w4 = widths[4],
+        w5 = widths[5],
+    );
+    out.push_str(&style.heading(&header_line));
+    out.push('\n');
+    for row in &rows {
+        out.push_str(&format!(
+            "{:<w0$}  {:>w1$}  {:<w2$}  {:>w3$}  {:>w4$}  {:>w5$}  {}\n",
+            row[0],
+            row[1],
+            row[2],
+            row[3],
+            row[4],
+            row[5],
+            row[6],
+            w0 = widths[0],
+            w1 = widths[1],
+            w2 = widths[2],
+            w3 = widths[3],
+            w4 = widths[4],
+            w5 = widths[5],
+        ));
+    }
+    out
 }
 
 fn select_targets(
@@ -952,5 +1276,31 @@ mod tests {
             select_targets(&[s1, s2], &all, "kill").unwrap().len(),
             2
         );
+    }
+
+    #[test]
+    fn formats_ps_uptime_and_table_cleanly() {
+        assert_eq!(format_etime("00:42"), "42s");
+        assert_eq!(format_etime("05:09"), "5m 09s");
+        assert_eq!(format_etime("02:15:30"), "2h 15m");
+        assert_eq!(format_etime("3-04:10:00"), "3d 4h");
+        assert_eq!(format_ps_table(&[]), "No running lma servers.\n");
+        let table = format_ps_table(&[PsEntry {
+            pid: Some(79252),
+            host: "127.0.0.1".into(),
+            port: 11438,
+            status: "loaded".into(),
+            models: vec![PsLoadedModel {
+                name: "Zeta2.1:8B".into(),
+                context_length: Some(4096),
+            }],
+            rss_bytes: Some(5 * 1024 * 1024 * 1024),
+            uptime: Some("12m 30s".into()),
+        }]);
+        assert!(table.contains("Zeta2.1:8B"));
+        assert!(table.contains("127.0.0.1:11438"));
+        assert!(table.contains("4096"));
+        assert!(table.contains("5.0 GiB"));
+        assert!(table.contains("loaded"));
     }
 }

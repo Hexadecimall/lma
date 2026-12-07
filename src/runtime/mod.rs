@@ -93,6 +93,7 @@ pub fn run(mut plan: Plan) -> Result<(), String> {
         Job::Stop(config) => stop::run(config, plan.json),
         Job::Kill(config) => server_ctl::run_kill(config, false, plan.json),
         Job::Restart(config) => server_ctl::run_restart(config, false, plan.json),
+        Job::Ps(config) => server_ctl::run_ps(config, plan.json),
         Job::Fetch(config) => crate::fetch::run(config),
         Job::Image(config) => imagegen::run(config),
         Job::Launch(config) => crate::tui::run(config),

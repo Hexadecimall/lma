@@ -226,6 +226,11 @@ fn short_flags(command: Command) -> &'static [(&'static str, &'static str, bool)
             ("-a", "--all", false),
             ("-f", "--force", false),
         ],
+        Command::Ps => &[
+            ("-ht", "--host", true),
+            ("-p", "--port", true),
+            ("-a", "--api-key", true),
+        ],
         Command::List => &[
             ("-j", "--json", false),
             ("-dr", "--dir", true),

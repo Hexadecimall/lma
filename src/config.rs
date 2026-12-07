@@ -19,6 +19,7 @@ pub enum Job {
     Stop(StopConfig),
     Kill(ServerControlConfig),
     Restart(ServerControlConfig),
+    Ps(PsConfig),
     Quantize(QuantizeConfig),
     Fetch(FetchConfig),
     Image(ImageConfig),
@@ -159,6 +160,24 @@ pub struct ServerControlConfig {
     pub pid: Option<u32>,
     pub all: bool,
     pub force: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PsConfig {
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    #[serde(serialize_with = "redact_key")]
+    pub api_key: Option<String>,
+}
+
+impl Default for PsConfig {
+    fn default() -> Self {
+        Self {
+            host: None,
+            port: None,
+            api_key: None,
+        }
+    }
 }
 
 /// HTTP endpoint profiles; `all` enables every adapter family.

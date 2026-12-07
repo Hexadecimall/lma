@@ -7,6 +7,7 @@ mod image;
 mod import;
 mod list;
 mod nss;
+mod ps;
 mod quantize;
 mod serve;
 mod server_ctl;
@@ -37,6 +38,7 @@ pub(super) enum Command {
     Stop,
     Kill,
     Restart,
+    Ps,
     Launch,
     List,
     Chat,
@@ -84,6 +86,7 @@ fn command_named(command: &OsStr) -> Option<Command> {
         "sp" => Some(Command::Stop),
         "k" => Some(Command::Kill),
         "r" => Some(Command::Restart),
+        "p" => Some(Command::Ps),
         "lh" => Some(Command::Launch),
         "l" => Some(Command::List),
         "c" => Some(Command::Chat),
@@ -106,6 +109,7 @@ pub(super) fn nss_command_named(command: &OsStr) -> Option<Command> {
         "stop" => Some(Command::Stop),
         "kill" => Some(Command::Kill),
         "restart" => Some(Command::Restart),
+        "ps" | "processes" => Some(Command::Ps),
         "launch" | "lh" => Some(Command::Launch),
         "list" => Some(Command::List),
         "chat" => Some(Command::Chat),
@@ -133,6 +137,7 @@ fn parse_command(command: Command, args: Args, syntax: Syntax) -> Result<Action,
         }
         Command::Stop => stop::parse(args),
         Command::Kill | Command::Restart => server_ctl::parse(args, command),
+        Command::Ps => ps::parse(args),
         Command::Quantize => quantize::parse(args, syntax),
         Command::Fetch => fetch::parse(args),
         Command::List => list::parse(args),
@@ -172,7 +177,7 @@ mod tests {
     }
 
     const ROOT_COMMANDS: &[&str] = &[
-        "a", "s", "sp", "lh", "l", "c", "q", "f", "i", "it", "ce", "d", "t", "u",
+        "a", "s", "sp", "k", "r", "p", "lh", "l", "c", "q", "f", "i", "it", "ce", "d", "t", "u",
     ];
 
     #[test]
@@ -184,6 +189,7 @@ mod tests {
             (vec!["sp", "-m", "local:latest", "-d"], "stop"),
             (vec!["k", "11438", "-d"], "kill"),
             (vec!["r", "11438", "-d"], "restart"),
+            (vec!["p", "11438", "-d"], "ps"),
             (vec!["u", "-c", "-d"], "update"),
             (vec!["lh", "-i", "-d"], "launch"),
             (vec!["c", "-i", "-d"], "chat"),
@@ -219,6 +225,7 @@ mod tests {
                 Job::Stop(_) => "stop",
                 Job::Kill(_) => "kill",
                 Job::Restart(_) => "restart",
+                Job::Ps(_) => "ps",
                 Job::Launch(config) => {
                     assert!(config.interactive);
                     assert_eq!(config.mode, expected);
@@ -254,6 +261,8 @@ mod tests {
             "stop",
             "kill",
             "restart",
+            "ps",
+            "processes",
             "launch",
             "list",
             "chat",

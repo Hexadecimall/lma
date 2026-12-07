@@ -31,6 +31,7 @@ pub(super) fn parse(mut args: Args, syntax: Syntax) -> Result<Action, String> {
                 Command::Stop => STOP,
                 Command::Kill => KILL,
                 Command::Restart => RESTART,
+                Command::Ps => PS,
                 Command::Launch => LAUNCH,
                 Command::List => LIST,
                 Command::Chat => CHAT,
@@ -51,6 +52,7 @@ pub(super) fn parse(mut args: Args, syntax: Syntax) -> Result<Action, String> {
                 Command::Stop => STOP,
                 Command::Kill => KILL,
                 Command::Restart => RESTART,
+                Command::Ps => PS,
                 Command::Launch => LAUNCH,
                 Command::List => LIST,
                 Command::Chat => CHAT,
@@ -74,6 +76,7 @@ pub(super) fn parse(mut args: Args, syntax: Syntax) -> Result<Action, String> {
         Command::Stop => STOP,
         Command::Kill => KILL,
         Command::Restart => RESTART,
+        Command::Ps => PS,
         Command::Launch => LAUNCH,
         Command::List => LIST,
         Command::Chat => CHAT,
@@ -104,6 +107,7 @@ COMMANDS
 ├─ t [OPTIONS] WAV       Whisper transcription / nss transcribe
 ├─ s [NAME]              Serve browser chat and HTTP APIs / nss serve [NAME]
 ├─ sp [-m NAME]          Stop/unload a model  / nss stop
+├─ p [PORT]              Running servers/models / nss ps
 ├─ k [PORT]              Kill running server(s) / nss kill
 ├─ r [PORT]              Restart server(s)    / nss restart
 │  ├─ s -p FILE          Select an explicit local GGUF
@@ -127,6 +131,7 @@ EXAMPLES
   lma s                       / lma nss serve (idle; models chosen by requests)
   lma s llama3.2              / lma nss serve llama3.2
   lma sp                     / lma nss stop
+  lma p [PORT]               / lma nss ps [--port PORT]
   lma k [PORT]               / lma nss kill [--port PORT|--all]
   lma r [PORT]               / lma nss restart [--port PORT|--all]
   lma s -p model.gguf -ct claude-code
@@ -318,6 +323,29 @@ Gracefully stops each matched lma server, waits for its port to clear, and
 re-launches the current lma executable detached in the background with the same
 serve flags (logs written to ~/.lma/servers/port-<PORT>.log). CLI API keys are
 never saved to disk; set LMA_API_KEY or restart manually when auth is required.
+";
+
+pub(super) const PS: &str = "\
+lma p — list running local lma servers and loaded models (like `ollama ps`).
+
+USAGE
+  lma p [PORT] [OPTIONS]
+  lma nss ps [PORT] [OPTIONS]
+  lma p
+  lma p 11438
+
+OPTIONS
+  PORT / -p PORT        Query a specific local port (1..65535)
+  -ht HOST              Loopback host for direct port queries (default: 127.0.0.1)
+  -a KEY                API key for authenticated /api/ps endpoints (redacted in previews)
+  -j                    JSON output (default: human-readable table)
+  -d                    Dry run; preview query configuration without contacting hosts
+  -h                    Show this help
+  NSS-only long flags: --host, --port, --api-key, --dry-run, --help
+
+Without PORT/-p/-ht, discovers all running local lma servers, queries each
+server's /api/ps (falling back to /health), and displays loaded model, PID,
+address, context length, resident memory, uptime, and status.
 ";
 
 pub(super) const SERVE: &str = "\
@@ -825,7 +853,7 @@ pub(super) const NSS: &str = "\
 lma nss — no short syntax.
 
 Use the SAME embedded engine with long command names and flags.
-Use acp, serve/server, stop, kill, restart, launch/lh, list, chat, transcribe, help,
+Use acp, serve/server, stop, kill, restart, ps, launch/lh, list, chat, transcribe, help,
 quantize/quant, fetch, import, create, delete, update, or image/imagen/image-gen/img.
 All legacy long aliases live HERE, not at root.
 Root commands/flags use first letters, then first + last on collisions.
@@ -841,6 +869,7 @@ EXAMPLES
   lma t -m whisper a.wav / lma nss transcribe -m whisper a.wav
   lma s llama3.2        / lma nss serve llama3.2
   lma sp -m llama3.2     / lma nss stop -m llama3.2
+  lma p                  / lma nss ps
   lma k 11438            / lma nss kill --port 11438
   lma r 11438            / lma nss restart --port 11438
   lma h s               / lma nss help serve
