@@ -396,6 +396,8 @@ MODEL & SPEED
                         Flash attention (default: auto)
       -pe    Conservative exact text-prefix reuse (default: on)
       -n  Disable reuse; context still persists
+      -ps N  Multi-prefix KV snapshot slots in RAM (default: 4; 0 = active only)
+      -pm N  RAM budget in MiB for multi-prefix KV snapshots (default: 1024)
       -k f16|q8_0|q4_0
                         Default: f16; quantized KV requires -f on
       -mk error|mmap
@@ -487,7 +489,8 @@ OTHER
 NSS-ONLY LONG-FORM OPTIONS
   --model, --path, --ollama, --ollama-dir, --projector, --mmproj, --n-gpu-layers,
   --ctx-size, --threads, --batch-size, --ubatch-size, --flash-attn,
-  --prompt-cache, --no-prompt-cache, --kv-cache, --memory-fallback,
+  --prompt-cache, --no-prompt-cache, --prompt-cache-slots, --prompt-cache-mib,
+  --kv-cache, --memory-fallback,
   --expert-cache-mib,
   --host, --port, --lan, --stt, --api, --client, --api-key, --dry-run, --help, --help-all
   Example: lma nss serve --path model.gguf --ctx-size 8192

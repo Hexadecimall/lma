@@ -108,6 +108,8 @@ type FnRelease = unsafe extern "C" fn(*mut c_void);
 type FnAddConfigEntry =
     unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> *mut c_void;
 type FnAppendCoreMl = unsafe extern "C" fn(*mut c_void, u32) -> *mut c_void;
+type FnAppendCuda = unsafe extern "C" fn(*mut c_void, c_int) -> *mut c_void;
+type FnAppendDml = unsafe extern "C" fn(*mut c_void, c_int) -> *mut c_void;
 
 pub(crate) struct OrtRuntime {
     _lib: Library,
@@ -115,6 +117,8 @@ pub(crate) struct OrtRuntime {
     env: *mut c_void,
     mem_info: *mut c_void,
     append_coreml: Option<FnAppendCoreMl>,
+    append_cuda: Option<FnAppendCuda>,
+    append_dml: Option<FnAppendDml>,
     #[allow(dead_code)]
     pub(crate) library_path: PathBuf,
     #[allow(dead_code)]
@@ -185,9 +189,11 @@ pub(crate) fn discover_library_candidates() -> Vec<PathBuf> {
     {
         candidates.push(PathBuf::from("/usr/local/lib/libonnxruntime.so"));
         candidates.push(PathBuf::from("/usr/lib/libonnxruntime.so"));
+        candidates.push(PathBuf::from("/usr/lib64/libonnxruntime.so"));
         candidates.push(PathBuf::from("/usr/lib/x86_64-linux-gnu/libonnxruntime.so"));
         candidates.push(PathBuf::from("/usr/lib/aarch64-linux-gnu/libonnxruntime.so"));
         if let Ok(home) = crate::models::storage::home_dir() {
+            candidates.push(home.join(".local/lib/libonnxruntime.so"));
             for app in ["Code", "Code - Insiders"] {
                 let base = home.join(".config").join(app).join("chatDictationRuntime");
                 collect_vscode_runtime_libs(&base, lib_name, &mut candidates);
@@ -202,6 +208,11 @@ pub(crate) fn discover_library_candidates() -> Vec<PathBuf> {
                     .join(app)
                     .join("chatDictationRuntime");
                 collect_vscode_runtime_libs(&base, lib_name, &mut candidates);
+            }
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            for app in ["Microsoft VS Code", "Microsoft VS Code Insiders"] {
+                candidates.push(PathBuf::from(&local).join("Programs").join(app).join(lib_name));
             }
         }
     }
@@ -279,6 +290,14 @@ impl OrtRuntime {
                     .get::<FnAppendCoreMl>(b"OrtSessionOptionsAppendExecutionProvider_CoreML\0")
                     .ok()
                     .map(|sym| *sym);
+                let append_cuda = lib
+                    .get::<FnAppendCuda>(b"OrtSessionOptionsAppendExecutionProvider_CUDA\0")
+                    .ok()
+                    .map(|sym| *sym);
+                let append_dml = lib
+                    .get::<FnAppendDml>(b"OrtSessionOptionsAppendExecutionProvider_DML\0")
+                    .ok()
+                    .map(|sym| *sym);
 
                 let create_env: FnCreateEnv = std::mem::transmute(*vtable.add(SLOT_CREATE_ENV));
                 let mut env = ptr::null_mut();
@@ -305,11 +324,13 @@ impl OrtRuntime {
                 crate::tui::logs::emit(
                     "onnx_runtime_init",
                     &format!(
-                        "loaded {} | ort_version={} | c_api=v{} | has_coreml={}",
+                        "loaded {} | ort_version={} | c_api=v{} | has_coreml={} | has_cuda={} | has_dml={}",
                         path.display(),
                         version,
                         ORT_API_VERSION,
-                        append_coreml.is_some()
+                        append_coreml.is_some(),
+                        append_cuda.is_some(),
+                        append_dml.is_some(),
                     ),
                 );
                 return Ok(Self {
@@ -318,6 +339,8 @@ impl OrtRuntime {
                     env,
                     mem_info,
                     append_coreml,
+                    append_cuda,
+                    append_dml,
                     library_path: path,
                     version,
                 });
@@ -371,14 +394,33 @@ impl OrtRuntime {
                     let _ = self.check(add_cfg(opts, k.as_ptr(), v.as_ptr()));
                 }
 
-                if use_coreml && let Some(append_coreml) = self.append_coreml {
-                    // Best-effort CoreML EP (flag 0 = default ANE+GPU+CPU); ignore failure so
-                    // INT4/MatMulNBits models fall back smoothly to optimized CPU kernels.
-                    let st = append_coreml(opts, 0);
-                    if !st.is_null() {
-                        let rel_st: FnRelease =
-                            std::mem::transmute(*self.vtable.add(SLOT_RELEASE_STATUS));
-                        rel_st(st);
+                let mut active_ep = "CPU";
+                if use_coreml {
+                    let rel_st: FnRelease =
+                        std::mem::transmute(*self.vtable.add(SLOT_RELEASE_STATUS));
+                    if let Some(append_coreml) = self.append_coreml {
+                        // Best-effort CoreML EP (flag 0 = default ANE+GPU+CPU); ignore failure so
+                        // INT4/MatMulNBits models fall back smoothly to optimized CPU kernels.
+                        let st = append_coreml(opts, 0);
+                        if st.is_null() {
+                            active_ep = "CoreML+CPU";
+                        } else {
+                            rel_st(st);
+                        }
+                    } else if let Some(append_cuda) = self.append_cuda {
+                        let st = append_cuda(opts, 0);
+                        if st.is_null() {
+                            active_ep = "CUDA+CPU";
+                        } else {
+                            rel_st(st);
+                        }
+                    } else if let Some(append_dml) = self.append_dml {
+                        let st = append_dml(opts, 0);
+                        if st.is_null() {
+                            active_ep = "DirectML+CPU";
+                        } else {
+                            rel_st(st);
+                        }
                     }
                 }
 
@@ -398,11 +440,7 @@ impl OrtRuntime {
                             .file_name()
                             .map(|n| n.to_string_lossy().into_owned())
                             .unwrap_or_else(|| model_path.display().to_string()),
-                        if use_coreml && self.append_coreml.is_some() {
-                            "CoreML+CPU"
-                        } else {
-                            "CPU"
-                        },
+                        active_ep,
                         threads.clamp(1, 64),
                         if disable_spinning { "off" } else { "on" },
                         load_ms,

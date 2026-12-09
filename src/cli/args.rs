@@ -204,6 +204,8 @@ fn short_flags(command: Command) -> &'static [(&'static str, &'static str, bool)
             ("-ce", "--chat-template", true),
             ("-pe", "--prompt-cache", false),
             ("-n", "--no-prompt-cache", false),
+            ("-ps", "--prompt-cache-slots", true),
+            ("-pm", "--prompt-cache-mib", true),
             ("-k", "--kv-cache", true),
             ("-mk", "--memory-fallback", true),
             ("-e", "--expert-cache-mib", true),

@@ -49,6 +49,18 @@ cuda = [
     "candle-core?/cuda",
     "candle-transformers?/cuda",
 ]
+vulkan = [
+    "llama-cpp-2/vulkan",
+    "llama-cpp-sys-2/vulkan",
+]
+rocm = [
+    "llama-cpp-2/rocm",
+    "llama-cpp-sys-2/rocm",
+]
+openmp = [
+    "llama-cpp-2/openmp",
+    "llama-cpp-sys-2/openmp",
+]
 
 [dependencies]
 llama-cpp-2 = { version = "=0.1.160", default-features = false, features = [

@@ -138,33 +138,56 @@ impl Platform {
         } else {
             ""
         };
-        Self::select(
+        Self::select_with_backends(
             std::env::consts::OS,
             std::env::consts::ARCH,
             environment,
             cfg!(feature = "metal"),
             cfg!(feature = "cuda"),
+            cfg!(feature = "vulkan"),
+            cfg!(feature = "rocm"),
         )
     }
 
+    #[cfg(test)]
     fn select(os: &str, arch: &str, environment: &str, metal: bool, cuda: bool) -> Result<Self> {
+        Self::select_with_backends(os, arch, environment, metal, cuda, false, false)
+    }
+
+    fn select_with_backends(
+        os: &str,
+        arch: &str,
+        environment: &str,
+        metal: bool,
+        cuda: bool,
+        vulkan: bool,
+        rocm: bool,
+    ) -> Result<Self> {
         let metal = metal || (os == "macos" && arch == "aarch64");
-        if metal && cuda {
-            return Err("no release asset can preserve both compiled Metal and CUDA backends; reinstall this build manually".into());
+        let gpu_count = usize::from(metal)
+            + usize::from(cuda)
+            + usize::from(vulkan)
+            + usize::from(rocm);
+        if gpu_count > 1 {
+            return Err("no release asset can preserve multiple compiled GPU backends; reinstall this build manually".into());
         }
         let backend = if metal {
             "metal"
         } else if cuda {
             "cuda"
+        } else if vulkan {
+            "vulkan"
+        } else if rocm {
+            "rocm"
         } else {
             "cpu"
         };
         let target = match (os, arch, environment, backend) {
             ("macos", "aarch64", _, "metal") => "aarch64-apple-darwin".into(),
-            ("linux", "x86_64" | "aarch64", "gnu" | "musl", "cpu" | "cuda") => {
+            ("linux", "x86_64" | "aarch64", "gnu" | "musl", "cpu" | "cuda" | "vulkan" | "rocm") => {
                 format!("{arch}-unknown-linux-{environment}")
             }
-            ("windows", "x86_64" | "aarch64" | "x86", "msvc" | "gnu", "cpu" | "cuda") => {
+            ("windows", "x86_64" | "aarch64" | "x86", "msvc" | "gnu", "cpu" | "cuda" | "vulkan" | "rocm") => {
                 let arch = if arch == "x86" { "i686" } else { arch };
                 format!("{arch}-pc-windows-{environment}")
             }
@@ -1246,6 +1269,28 @@ mod tests {
                 .unwrap()
                 .asset_name(version())
                 .ends_with("gnu-cuda.exe")
+        );
+        assert_eq!(
+            Platform::select_with_backends("linux", "x86_64", "gnu", false, false, true, false)
+                .unwrap()
+                .asset_name(version()),
+            "lma-v1.2.3-x86_64-unknown-linux-gnu-vulkan"
+        );
+        assert_eq!(
+            Platform::select_with_backends("windows", "x86_64", "msvc", false, false, true, false)
+                .unwrap()
+                .asset_name(version()),
+            "lma-v1.2.3-x86_64-pc-windows-msvc-vulkan.exe"
+        );
+        assert_eq!(
+            Platform::select_with_backends("linux", "x86_64", "gnu", false, false, false, true)
+                .unwrap()
+                .asset_name(version()),
+            "lma-v1.2.3-x86_64-unknown-linux-gnu-rocm"
+        );
+        assert!(
+            Platform::select_with_backends("linux", "x86_64", "gnu", false, true, true, false)
+                .is_err()
         );
         assert_eq!(
             Platform::select("freebsd", "x86_64", "", false, false)

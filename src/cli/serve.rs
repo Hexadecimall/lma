@@ -152,6 +152,22 @@ pub(super) fn parse(mut args: Args, command: Command) -> Result<Action, String> 
                 flag.switch()?;
                 config.prompt_cache = false;
             }
+            "--prompt-cache-slots" => {
+                let value = args.text(&flag)?;
+                config.prompt_cache_slots = value
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|slots| *slots <= 64)
+                    .ok_or("--prompt-cache-slots must be an integer between 0 and 64")?;
+            }
+            "--prompt-cache-mib" => {
+                let value = args.text(&flag)?;
+                config.prompt_cache_mib = value
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|mib| *mib <= 65_536)
+                    .ok_or("--prompt-cache-mib must be an integer between 0 and 65536 MiB")?;
+            }
             "--kv-cache" => {
                 config.kv_cache = args.text(&flag)?;
                 if !matches!(config.kv_cache.as_str(), "f16" | "q8_0" | "q4_0") {

@@ -52,6 +52,10 @@ pub struct ServeConfig {
     #[serde(skip)]
     pub explicit_load: Vec<String>,
     pub prompt_cache: bool,
+    /// Number of in-RAM LRU multi-prefix KV snapshot slots (0 = active slot only).
+    pub prompt_cache_slots: usize,
+    /// RAM budget in MiB for multi-prefix KV snapshots across all slots (0 = disabled).
+    pub prompt_cache_mib: usize,
     pub kv_cache: String,
     pub memory_fallback: String,
     /// Compact routed-expert device-slot budget in MiB; zero disables it.
@@ -120,6 +124,8 @@ impl Default for ServeConfig {
             definition: None,
             explicit_load: Vec::new(),
             prompt_cache: true,
+            prompt_cache_slots: 4,
+            prompt_cache_mib: 1024,
             kv_cache: "f16".into(),
             memory_fallback: "error".into(),
             expert_cache_mib: 0,
@@ -452,7 +458,11 @@ const fn metal_backend_compiled() -> bool {
 }
 
 pub const fn default_gpu_layers() -> u32 {
-    if metal_backend_compiled() || cfg!(feature = "cuda") {
+    if metal_backend_compiled()
+        || cfg!(feature = "cuda")
+        || cfg!(feature = "vulkan")
+        || cfg!(feature = "rocm")
+    {
         ALL_GPU_LAYERS
     } else {
         0
@@ -476,6 +486,12 @@ pub fn backend_report(gpu_layers: u32) -> BackendReport {
     }
     if cfg!(feature = "cuda") {
         compiled_backends.push("cuda");
+    }
+    if cfg!(feature = "vulkan") {
+        compiled_backends.push("vulkan");
+    }
+    if cfg!(feature = "rocm") {
+        compiled_backends.push("rocm");
     }
     BackendReport {
         compiled_backends,
@@ -562,6 +578,8 @@ mod tests {
         let expected = if cfg!(any(
             feature = "metal",
             feature = "cuda",
+            feature = "vulkan",
+            feature = "rocm",
             all(target_os = "macos", target_arch = "aarch64")
         )) {
             ALL_GPU_LAYERS
@@ -589,6 +607,14 @@ mod tests {
             assert_eq!(
                 report.compiled_backends.contains(&"cuda"),
                 cfg!(feature = "cuda")
+            );
+            assert_eq!(
+                report.compiled_backends.contains(&"vulkan"),
+                cfg!(feature = "vulkan")
+            );
+            assert_eq!(
+                report.compiled_backends.contains(&"rocm"),
+                cfg!(feature = "rocm")
             );
             assert_eq!(report.requested_gpu_layers, layers);
             assert_eq!(

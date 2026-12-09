@@ -5,7 +5,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use encoding_rs::{CoderResult, Decoder, UTF_8};
@@ -13,6 +13,7 @@ use llama_cpp_2::{
     context::{
         LlamaContext,
         params::{KvCacheType, LlamaContextParams, LlamaPoolingType},
+        session::{LlamaStateSeqFlags, SeqState},
     },
     llama_backend::LlamaBackend,
     llama_batch::LlamaBatch,
@@ -1052,6 +1053,178 @@ impl Drop for LoadedModel {
     }
 }
 
+const MIN_PREFIX_SLOT_TOKENS: usize = 64;
+const MIN_PREFIX_RESTORE_GAIN: usize = 32;
+
+trait CachedStateSize {
+    fn byte_len(&self) -> usize;
+}
+
+impl CachedStateSize for SeqState {
+    fn byte_len(&self) -> usize {
+        SeqState::byte_len(self)
+    }
+}
+
+struct PrefixCacheSlot<S> {
+    id: u64,
+    tokens: Vec<LlamaToken>,
+    state: S,
+    last_used: u64,
+}
+
+struct PrefixCachePool<S = SeqState> {
+    slots: Vec<PrefixCacheSlot<S>>,
+    max_slots: usize,
+    max_bytes: usize,
+    total_bytes: usize,
+    tick: u64,
+    next_id: u64,
+}
+
+impl<S: CachedStateSize> PrefixCachePool<S> {
+    fn new(max_slots: usize, max_mib: usize) -> Self {
+        Self {
+            slots: Vec::new(),
+            max_slots,
+            max_bytes: max_mib.saturating_mul(1024 * 1024),
+            total_bytes: 0,
+            tick: 0,
+            next_id: 1,
+        }
+    }
+
+    fn enabled(&self) -> bool {
+        self.max_slots > 0 && self.max_bytes > 0
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.saturating_add(1);
+        self.tick
+    }
+
+    fn best_match(&self, tokens: &[LlamaToken]) -> Option<(usize, usize)> {
+        if !self.enabled() || tokens.len() <= 1 {
+            return None;
+        }
+        let mut best: Option<(usize, usize, u64)> = None;
+        for (idx, slot) in self.slots.iter().enumerate() {
+            let keep = prefix_to_reuse(&slot.tokens, tokens, true);
+            if keep == 0 {
+                continue;
+            }
+            let better = match best {
+                None => true,
+                Some((_, best_keep, best_tick)) => {
+                    keep > best_keep || (keep == best_keep && slot.last_used > best_tick)
+                }
+            };
+            if better {
+                best = Some((idx, keep, slot.last_used));
+            }
+        }
+        best.map(|(idx, keep, _)| (idx, keep))
+    }
+
+    fn take(&mut self, index: usize) -> PrefixCacheSlot<S> {
+        let slot = self.slots.swap_remove(index);
+        self.total_bytes = self.total_bytes.saturating_sub(slot.state.byte_len());
+        slot
+    }
+
+    fn has_covering_prefix(&mut self, tokens: &[LlamaToken]) -> bool {
+        if let Some(slot) = self
+            .slots
+            .iter()
+            .position(|slot| slot.tokens.starts_with(tokens))
+        {
+            let tick = self.next_tick();
+            self.slots[slot].last_used = tick;
+            return true;
+        }
+        false
+    }
+
+    fn insert(&mut self, tokens: Vec<LlamaToken>, state: S) -> Option<(u64, usize)> {
+        let new_bytes = state.byte_len();
+        if !self.enabled() || new_bytes == 0 || new_bytes > self.max_bytes {
+            return None;
+        }
+        if self.has_covering_prefix(&tokens) {
+            return None;
+        }
+        // Replace an existing slot that is a prefix of `tokens` or shares >=75% overlap
+        // so rapid edits in one file refresh that file's slot instead of crowding out others.
+        if let Some(replace_idx) = self.find_overlapping_slot(&tokens) {
+            let old = self.slots.swap_remove(replace_idx);
+            self.total_bytes = self.total_bytes.saturating_sub(old.state.byte_len());
+        }
+        while !self.slots.is_empty()
+            && (self.slots.len() >= self.max_slots
+                || self.total_bytes.saturating_add(new_bytes) > self.max_bytes)
+        {
+            let Some((lru_idx, _)) = self
+                .slots
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, slot)| slot.last_used)
+            else {
+                break;
+            };
+            let evicted = self.slots.swap_remove(lru_idx);
+            let freed = evicted.state.byte_len();
+            self.total_bytes = self.total_bytes.saturating_sub(freed);
+            crate::tui::logs::emit(
+                "prompt_cache",
+                &format!(
+                    "evicted lru slot #{} | tokens={} | freed={:.1} MiB",
+                    evicted.id,
+                    evicted.tokens.len(),
+                    freed as f64 / (1024.0 * 1024.0),
+                ),
+            );
+        }
+        if self.slots.len() >= self.max_slots
+            || self.total_bytes.saturating_add(new_bytes) > self.max_bytes
+        {
+            return None;
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        let tick = self.next_tick();
+        self.total_bytes = self.total_bytes.saturating_add(new_bytes);
+        self.slots.push(PrefixCacheSlot {
+            id,
+            tokens,
+            state,
+            last_used: tick,
+        });
+        Some((id, new_bytes))
+    }
+
+    fn find_overlapping_slot(&self, tokens: &[LlamaToken]) -> Option<usize> {
+        let mut best: Option<(usize, usize)> = None;
+        for (idx, slot) in self.slots.iter().enumerate() {
+            let common = slot
+                .tokens
+                .iter()
+                .zip(tokens)
+                .take_while(|(a, b)| a == b)
+                .count();
+            let min_len = slot.tokens.len().min(tokens.len());
+            if min_len == 0 {
+                continue;
+            }
+            if common == slot.tokens.len() || common * 4 >= min_len * 3 {
+                if best.is_none_or(|(_, best_common)| common > best_common) {
+                    best = Some((idx, common));
+                }
+            }
+        }
+        best.map(|(idx, _)| idx)
+    }
+}
+
 struct Session<'model> {
     context: LlamaContext<'model>,
     // Allocated only for embedding work; never shares generation KV/prefix state.
@@ -1067,6 +1240,7 @@ struct Session<'model> {
     // unevaluated final token or unaccepted speculative tokens.
     cached_output: Vec<LlamaToken>,
     reuse_prefix: bool,
+    prefix_pool: PrefixCachePool<SeqState>,
     native_state: GenerationState,
     draft_history: Option<super::speculation::DraftHistory>,
     draft_session: Option<DraftSession<'model>>,
@@ -1762,6 +1936,10 @@ impl LlamaEngine {
                 cached_prompt: Vec::new(),
                 cached_output: Vec::new(),
                 reuse_prefix,
+                prefix_pool: PrefixCachePool::new(
+                    if reuse_prefix { config.prompt_cache_slots } else { 0 },
+                    if reuse_prefix { config.prompt_cache_mib } else { 0 },
+                ),
                 native_state,
                 draft_history: spec_enabled.then(super::speculation::DraftHistory::default),
                 draft_session,
@@ -2161,6 +2339,76 @@ impl Session<'_> {
         self.decode_batch("generation")
     }
 
+    fn save_active_prefix_to_pool(&mut self) {
+        if !self.reuse_prefix
+            || !self.prefix_pool.enabled()
+            || self.native_state.full_clear_required
+        {
+            return;
+        }
+        let active_len = self.cached_prompt.len() + self.cached_output.len();
+        if active_len < MIN_PREFIX_SLOT_TOKENS {
+            return;
+        }
+        let mut active_tokens = Vec::with_capacity(active_len);
+        active_tokens.extend_from_slice(&self.cached_prompt);
+        active_tokens.extend_from_slice(&self.cached_output);
+        if self.prefix_pool.has_covering_prefix(&active_tokens) {
+            return;
+        }
+        let min = self.context.kv_cache_seq_pos_min(0);
+        let max = self.context.kv_cache_seq_pos_max(0);
+        if !prefix_is_resident(active_len, min, max) {
+            return;
+        }
+        if usize::try_from(max).ok() != active_len.checked_sub(1) {
+            if !u32::try_from(active_len).is_ok_and(|pos| {
+                matches!(
+                    self.context.clear_kv_cache_seq(Some(0), Some(pos), None),
+                    Ok(true)
+                )
+            }) {
+                return;
+            }
+            let min = self.context.kv_cache_seq_pos_min(0);
+            let max = self.context.kv_cache_seq_pos_max(0);
+            if min != 0 || usize::try_from(max).ok() != active_len.checked_sub(1) {
+                return;
+            }
+        }
+        let estimated_size = self
+            .context
+            .state_seq_get_size_ext(0, LlamaStateSeqFlags::empty());
+        if estimated_size == 0 || estimated_size > self.prefix_pool.max_bytes {
+            return;
+        }
+        let t0 = Instant::now();
+        match self.context.state_seq_get(0, LlamaStateSeqFlags::empty()) {
+            Ok(state) => {
+                if let Some((slot_id, bytes)) = self.prefix_pool.insert(active_tokens, state) {
+                    crate::tui::logs::emit(
+                        "prompt_cache",
+                        &format!(
+                            "saved slot #{slot_id} | tokens={active_len} | size={:.1} MiB | slots={}/{} | total={:.1}/{:.1} MiB | save={:.1} ms",
+                            bytes as f64 / (1024.0 * 1024.0),
+                            self.prefix_pool.slots.len(),
+                            self.prefix_pool.max_slots,
+                            self.prefix_pool.total_bytes as f64 / (1024.0 * 1024.0),
+                            self.prefix_pool.max_bytes as f64 / (1024.0 * 1024.0),
+                            t0.elapsed().as_secs_f64() * 1000.0,
+                        ),
+                    );
+                }
+            }
+            Err(err) => {
+                crate::tui::logs::emit(
+                    "prompt_cache",
+                    &format!("save active prefix failed ({err}); continuing without snapshot"),
+                );
+            }
+        }
+    }
+
     fn prefill_text(
         &mut self,
         tokens: Vec<LlamaToken>,
@@ -2173,38 +2421,118 @@ impl Session<'_> {
             &tokens,
             self.reuse_prefix,
         );
-        // Only use a prefix still present in native memory, including sliding-window
-        // layers (the pinned memory API reports their minimum retained position).
-        // Do not force full-size SWA caches just for reuse: preserve GPU-fit models.
-        // Unsupported partial removal also falls back to a full prefill.
-        if keep > 0 {
+        let active_len = self.cached_prompt.len() + self.cached_output.len();
+        let mut restored_from_pool = false;
+
+        if self.reuse_prefix
+            && self.prefix_pool.enabled()
+            && let Some((slot_idx, slot_keep)) = self.prefix_pool.best_match(&tokens)
+            && slot_keep >= keep.saturating_add(MIN_PREFIX_RESTORE_GAIN)
+        {
+            // Take the target slot out first so active↔slot swap never double-counts RAM.
+            let slot = self.prefix_pool.take(slot_idx);
+            self.save_active_prefix_to_pool();
+            let t0 = Instant::now();
             self.native_state.mark_dirty();
-            if !prefix_is_resident(
-                keep,
-                self.context.kv_cache_seq_pos_min(0),
-                self.context.kv_cache_seq_pos_max(0),
-            ) {
-                keep = 0;
-            } else if !matches!(
-                self.context
-                    .clear_kv_cache_seq(Some(0), Some(keep as u32), None),
-                Ok(true)
-            ) {
-                // A rejected/partial mutation must not be treated as clean.
+            self.context.clear_kv_cache();
+            let restore_ok = match self.context.state_seq_set(&slot.state, 0) {
+                Ok(()) => {
+                    let min = self.context.kv_cache_seq_pos_min(0);
+                    let max = self.context.kv_cache_seq_pos_max(0);
+                    let trim_ok = if !prefix_is_resident(slot_keep, min, max) {
+                        false
+                    } else if usize::try_from(max).ok() == slot_keep.checked_sub(1) {
+                        true
+                    } else {
+                        u32::try_from(slot_keep).is_ok_and(|pos| {
+                            matches!(
+                                self.context.clear_kv_cache_seq(Some(0), Some(pos), None),
+                                Ok(true)
+                            )
+                        }) && self.context.kv_cache_seq_pos_min(0) == 0
+                            && usize::try_from(self.context.kv_cache_seq_pos_max(0)).ok()
+                                == slot_keep.checked_sub(1)
+                    };
+                    if trim_ok {
+                        self.cached_prompt = slot.tokens[..slot_keep].to_vec();
+                        self.cached_output.clear();
+                        self.native_state.full_clear_required = false;
+                        let gain = slot_keep.saturating_sub(keep);
+                        keep = slot_keep;
+                        restored_from_pool = true;
+                        crate::tui::logs::emit(
+                            "prompt_cache",
+                            &format!(
+                                "restored slot #{} | reused={slot_keep}/{} tokens (+{gain} over active) | size={:.1} MiB | restore={:.1} ms",
+                                slot.id,
+                                tokens.len(),
+                                slot.state.byte_len() as f64 / (1024.0 * 1024.0),
+                                t0.elapsed().as_secs_f64() * 1000.0,
+                            ),
+                        );
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Err(err) => {
+                    crate::tui::logs::emit(
+                        "prompt_cache",
+                        &format!(
+                            "restore slot #{} failed ({err}); falling back to full prefill",
+                            slot.id
+                        ),
+                    );
+                    false
+                }
+            };
+            if !restore_ok {
                 self.native_state.require_full_clear();
+                self.reset();
                 keep = 0;
             }
         }
-        if keep == 0 {
-            self.reset();
-        } else {
-            // The old suffix is gone. Never label new partially decoded KV with
-            // token IDs from the previous request if prefill is cancelled.
-            self.cached_prompt.truncate(keep);
-            let reused_output = keep - self.cached_prompt.len();
-            self.cached_prompt
-                .extend_from_slice(&self.cached_output[..reused_output]);
-            self.cached_output.clear();
+
+        if !restored_from_pool {
+            // Switching away from a substantial active prefix? Snapshot it before trimming/resetting.
+            if active_len >= MIN_PREFIX_SLOT_TOKENS
+                && active_len.saturating_sub(keep) >= MIN_PREFIX_RESTORE_GAIN
+            {
+                self.save_active_prefix_to_pool();
+            }
+            // Only use a prefix still present in native memory, including sliding-window
+            // layers (the pinned memory API reports their minimum retained position).
+            // Do not force full-size SWA caches just for reuse: preserve GPU-fit models.
+            // Unsupported partial removal also falls back to a full prefill.
+            if keep > 0 {
+                self.native_state.mark_dirty();
+                if !prefix_is_resident(
+                    keep,
+                    self.context.kv_cache_seq_pos_min(0),
+                    self.context.kv_cache_seq_pos_max(0),
+                ) {
+                    keep = 0;
+                } else if !matches!(
+                    self.context
+                        .clear_kv_cache_seq(Some(0), Some(keep as u32), None),
+                    Ok(true)
+                ) {
+                    // A rejected/partial mutation must not be treated as clean.
+                    self.native_state.require_full_clear();
+                    keep = 0;
+                }
+            }
+            if keep == 0 {
+                self.reset();
+            } else {
+                // The old suffix is gone. Never label new partially decoded KV with
+                // token IDs from the previous request if prefill is cancelled.
+                self.cached_prompt.truncate(keep);
+                let reused_output = keep - self.cached_prompt.len();
+                self.cached_prompt
+                    .extend_from_slice(&self.cached_output[..reused_output]);
+                self.cached_output.clear();
+            }
         }
         if self.reuse_prefix {
             self.cached_prompt
@@ -7683,5 +8011,81 @@ mod tests {
         assert!(options.validate(16).is_err());
         options.top_p = 1.0;
         assert!(options.validate(16).is_ok());
+    }
+
+    #[derive(Clone)]
+    struct DummyState(usize);
+    impl CachedStateSize for DummyState {
+        fn byte_len(&self) -> usize {
+            self.0
+        }
+    }
+
+    fn toks(base: i32, count: usize) -> Vec<LlamaToken> {
+        (0..count).map(|i| LlamaToken(base + i as i32)).collect()
+    }
+
+    #[test]
+    fn prefix_cache_pool_matches_best_slot_and_evicts_lru_by_count_and_budget() {
+        let mut pool = PrefixCachePool::<DummyState>::new(2, 2); // 2 slots, 2 MiB
+        let mib = 1024 * 1024;
+        let a = toks(1000, 100);
+        let b = toks(2000, 100);
+        let c = toks(3000, 100);
+
+        assert!(pool.insert(a.clone(), DummyState(mib)).is_some());
+        assert!(pool.insert(b.clone(), DummyState(mib)).is_some());
+        assert_eq!(pool.slots.len(), 2);
+        assert_eq!(pool.total_bytes, 2 * mib);
+
+        // Best match picks slot A for a prompt extending A.
+        let mut a_ext = a.clone();
+        a_ext.push(LlamaToken(9999));
+        let (idx, keep) = pool.best_match(&a_ext).expect("match A");
+        assert_eq!(keep, 100);
+        // Taking slot A frees its slot and byte budget for inserting C.
+        let taken = pool.take(idx);
+        assert_eq!(taken.tokens, a);
+        assert_eq!(pool.slots.len(), 1);
+        assert_eq!(pool.total_bytes, mib);
+
+        // Inserting C fits alongside B; then re-inserting A evicts B (oldest LRU).
+        assert!(pool.insert(c.clone(), DummyState(mib)).is_some());
+        assert!(pool.insert(a.clone(), DummyState(mib)).is_some());
+        assert_eq!(pool.slots.len(), 2);
+        assert!(pool.best_match(&b).is_none());
+        assert!(pool.best_match(&c).is_some());
+        assert!(pool.best_match(&a_ext).is_some());
+    }
+
+    #[test]
+    fn prefix_cache_pool_deduplicates_and_replaces_overlapping_edits() {
+        let mut pool = PrefixCachePool::<DummyState>::new(4, 16);
+        let base = toks(100, 100);
+        assert!(pool.insert(base.clone(), DummyState(1024)).is_some());
+
+        // Shorter covered prefix is skipped without adding a duplicate slot.
+        assert!(pool.insert(base[..80].to_vec(), DummyState(1024)).is_none());
+        assert_eq!(pool.slots.len(), 1);
+
+        // Slight edit at the tail (>=75% shared prefix) replaces the existing slot in place.
+        let mut edited = base[..90].to_vec();
+        edited.extend(toks(9000, 20));
+        assert!(pool.insert(edited.clone(), DummyState(2048)).is_some());
+        assert_eq!(pool.slots.len(), 1);
+        assert_eq!(pool.total_bytes, 2048);
+        let (_, keep) = pool.best_match(&edited).unwrap();
+        assert_eq!(keep, edited.len() - 1);
+    }
+
+    #[test]
+    fn prefix_cache_pool_respects_disabled_and_oversized_limits() {
+        let mut disabled = PrefixCachePool::<DummyState>::new(0, 1024);
+        assert!(!disabled.enabled());
+        assert!(disabled.insert(toks(1, 100), DummyState(1024)).is_none());
+
+        let mut tiny = PrefixCachePool::<DummyState>::new(4, 1); // 1 MiB
+        assert!(tiny.insert(toks(1, 100), DummyState(2 * 1024 * 1024)).is_none());
+        assert!(tiny.slots.is_empty());
     }
 }

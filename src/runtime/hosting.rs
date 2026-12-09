@@ -150,6 +150,8 @@ fn same_resident(left: &ServeConfig, right: &ServeConfig) -> bool {
         definition,
         explicit_load: _,
         prompt_cache,
+        prompt_cache_slots,
+        prompt_cache_mib,
         kv_cache,
         memory_fallback,
         expert_cache_mib,
@@ -174,6 +176,8 @@ fn same_resident(left: &ServeConfig, right: &ServeConfig) -> bool {
         && chat_template == &right.chat_template
         && definition == &right.definition
         && prompt_cache == &right.prompt_cache
+        && prompt_cache_slots == &right.prompt_cache_slots
+        && prompt_cache_mib == &right.prompt_cache_mib
         && kv_cache == &right.kv_cache
         && memory_fallback == &right.memory_fallback
         && expert_cache_mib == &right.expert_cache_mib
@@ -1321,6 +1325,7 @@ mod tests {
             }))),
             operations: Arc::new(Mutex::new(())),
             epoch: Arc::new(AtomicU64::new(0)),
+            stt_label: None,
         }
     }
     fn request(path: &str, body: Value) -> Request {
@@ -1902,6 +1907,7 @@ mod tests {
             }))),
             operations: Arc::new(Mutex::new(())),
             epoch: Arc::new(AtomicU64::new(0)),
+            stt_label: None,
         };
         let stopping = host.clone();
         let caller = tokio::spawn(async move { stopping.stop(None).await });
@@ -2184,6 +2190,8 @@ mod tests {
                 c.definition = Some(modelfile::parse("FROM fixture\nSYSTEM different").unwrap())
             }),
             ("prompt_cache", |c| c.prompt_cache = !c.prompt_cache),
+            ("prompt_cache_slots", |c| c.prompt_cache_slots = 8),
+            ("prompt_cache_mib", |c| c.prompt_cache_mib = 512),
             ("kv_cache", |c| c.kv_cache = "q8_0".into()),
             ("memory_fallback", |c| c.memory_fallback = "mmap".into()),
             ("expert_cache_mib", |c| c.expert_cache_mib = 1024),
@@ -2549,6 +2557,7 @@ mod tests {
             loaded: Arc::new(RwLock::new(None)),
             operations: Arc::new(Mutex::new(())),
             epoch: Arc::new(AtomicU64::new(0)),
+            stt_label: None,
         };
         (dir, root, host)
     }

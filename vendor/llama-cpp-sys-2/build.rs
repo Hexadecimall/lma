@@ -1167,6 +1167,12 @@ fn main() {
     if cfg!(feature = "cuda") {
         config.define("GGML_CUDA", "ON");
         config.define("GGML_CUDA_NCCL", "OFF");
+        if env::var_os("GGML_CUDA_FA_ALL_QUANTS").is_none() {
+            config.define("GGML_CUDA_FA_ALL_QUANTS", "ON");
+        }
+        if env::var_os("GGML_CUDA_GRAPHS").is_none() {
+            config.define("GGML_CUDA_GRAPHS", "ON");
+        }
 
         if cfg!(feature = "cuda-no-vmm") {
             config.define("GGML_CUDA_NO_VMM", "ON");
@@ -1175,6 +1181,12 @@ fn main() {
 
     if cfg!(feature = "rocm") {
         config.define("GGML_HIP", "ON");
+        if env::var_os("GGML_HIP_GRAPHS").is_none() {
+            config.define("GGML_HIP_GRAPHS", "ON");
+        }
+        if env::var_os("GGML_HIP_MMQ_MFMA").is_none() {
+            config.define("GGML_HIP_MMQ_MFMA", "ON");
+        }
     }
 
     if cfg!(feature = "opencl") {
