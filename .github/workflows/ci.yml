@@ -52,12 +52,13 @@ jobs:
         shell: pwsh
         run: |
           $wrapper = Get-Content -LiteralPath install/install.ps1
-          $fixture = Join-Path $env:RUNNER_TEMP 'lma pipeline fixture'
+          $env:USERPROFILE = Join-Path $env:RUNNER_TEMP 'lma pipeline fixture'
+          $fixture = Join-Path $env:USERPROFILE '.lma/source'
           New-Item -ItemType Directory -Path (Join-Path $fixture 'install') -Force | Out-Null
           if (@($wrapper).Count -ne 1) { throw 'The bootstrap must fit on one line for iex' }
           Copy-Item -LiteralPath install/source_install.ps1 -Destination (Join-Path $fixture 'install/source_install.ps1')
           Set-Content -LiteralPath (Join-Path $fixture 'install/source_install.py') -Value "print('pipeline-installer-ok')" -Encoding ASCII
-          Push-Location $fixture
+          Push-Location $env:RUNNER_TEMP
           try {
             $output = $wrapper | Invoke-Expression
             if ($LASTEXITCODE -ne 0 -or $output -notcontains 'pipeline-installer-ok') {
