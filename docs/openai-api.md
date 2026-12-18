@@ -276,7 +276,7 @@ under `/v1/files`. No model is required. Data stays in `~/.lma/openai/files`;
 non-loopback binds require an administrator API key. The initial secure storage
 implementation requires Linux/macOS/Android and atomic no-replace rename support;
 Windows and FreeBSD Files storage are not implemented. Embedded
-in-process desktop/TUI routers do not expose Files. See the
+in-process terminal chat does not expose Files. See the
 [Files notes](openai-files-034.md) for quotas, recovery and durability boundaries.
 
 Files are local single-administrator storage, not hosted processing. Accepting an

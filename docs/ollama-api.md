@@ -2,7 +2,7 @@
 
 `lma s` starts the CLI HTTP host **without requiring or loading a model**.
 It discovers installed models and loads the model named by a request. It keeps **one resident model at a time**, not one process per model.
-Desktop/TUI in-process sessions remain explicitly selected single-model sessions.
+Terminal chat sessions remain explicitly selected single-model sessions.
 This is an implemented protocol subset, not complete Ollama parity.
 
 ## Routes
@@ -88,7 +88,7 @@ A generation's response owns a lifecycle lease through body completion or
 client disconnect. Switching/stopping during an active request returns **409**;
 cancel that request first. Models are torn down before loading their replacement,
 so large native model processes do not overlap. HTTP stop unloads models from the
-HTTP host, not unrelated desktop/TUI sessions or an Ollama daemon.
+HTTP host, not unrelated terminal chat sessions or an Ollama daemon.
 
 Ollama generation accepts `keep_alive` as seconds, a duration string (`30s`,
 `5m`, `1h`, `100ms`), or `-1` for indefinite residency. Omission defaults to five
@@ -211,7 +211,7 @@ startup/default context for that resident; subsequent requests that omit it keep
 the resident context. Repeating the same context reuses the worker and prefix
 cache. Malformed resize requests are rejected before unloading the current model;
 active response leases return 409 rather than being interrupted. Pinned
-in-process/desktop sessions cannot resize and still require matching context.
+pinned in-process sessions cannot resize and still require matching context.
 
 Unknown options fail. JSON/schema `format` and separate thinking control/output
 remain unsupported. `think:false` does not suppress a model's internal reasoning.

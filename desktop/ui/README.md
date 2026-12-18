@@ -1,4 +1,6 @@
-# Desktop workspace
+# Legacy desktop workspace
+
+This source is retained for reference. The supported interface is the [browser UI served by `lma s`](../../README.md#browser-chat).
 
 Isolated desktop assets. Tauri `build.frontendDist` points to `ui` relative to
 `desktop/tauri.conf.json`. These assets do not import or modify the browser UI.

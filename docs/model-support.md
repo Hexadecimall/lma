@@ -33,7 +33,7 @@ lma c -p /models/model-00002-of-00003.gguf
 Discovery lists a complete set once and reports the combined part size. It warns
 and excludes invalid/incomplete sets. Preparation checks split indices, counts,
 architecture agreement when present, tensor totals and basic header/offset bounds
-before a desktop host unloads its current model. The native loader performs the
+before the host unloads a currently resident model. The native loader performs the
 actual weight-format validation and loads the parts directly.
 
 Inspection accepts little-endian GGUF v2/v3. Limits: 256 parts, 128 MiB per header,
@@ -97,17 +97,4 @@ Root transcription flag `-t` (NSS `--threads`) controls spectral preprocessing, 
 pool. GPU defaults on only with an explicitly compiled speech GPU backend;
 `-g on` (NSS `--gpu on`) errors if unavailable rather than silently using CPU.
 
-Desktop: click the microphone or press **Ctrl/Cmd+Shift+D** to start/stop.
-Choose an installed compatible speech model, or inspect a Hugging Face
-owner/repository and explicitly install the displayed files/size/revision. There
-is no compiled-in model choice. Downloads go beneath `~/.lma/models/huggingface/`;
-only the selected local directory is saved. Captured audio is
-bounded to 120 seconds, sent to the Rust backend in process, and not saved or
-uploaded. Recognized text is appended to the draft, never automatically sent.
-Microphone permission must be granted. Native microphone capture and real
-speech transcription still require end-to-end validation; UI/component tests
-are not a substitute. Concurrent LLM and Whisper allocations also need memory.
-
-macOS source/Tauri bundles include a microphone usage description. Sandboxed
-redistributions additionally require the appropriate audio-input entitlement;
-the source installer does not produce an App Store sandboxed application.
+Browser dictation: start `lma s -st nemotron` or `lma s -st DIR`, then open the browser UI and click the microphone. Use localhost or HTTPS and grant microphone permission. The browser sends audio to the lma server for transcription and inserts recognized text into the draft without sending a chat message. Use a trusted server for remote browser sessions. Concurrent text and speech models need additional memory.

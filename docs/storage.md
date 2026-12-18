@@ -14,26 +14,15 @@ Resolving a default path does not create it.
 | Model aliases and Modelfile definitions                                 | `~/.lma/models/.registry-v1.json`                                                                |
 | Registry mutation lock                                                  | `~/.lma/models/.registry-v1.lock`                                                                |
 | Learned expert-routing frequencies and locks                            | `~/.lma/expert-cache/`                                                                           |
-| Optional defaults configuration                                         | `~/.lma/config.json`                                                                             |
 | Source installation registration                                        | `~/.lma/source-install.json`                                                                     |
-| Desktop settings, saved model selection, dictation selection, workspace | `~/.lma/app-settings.json`, `model-preferences.json`, `dictation.json`, `desktop-workspace.json` |
-| Desktop app config/data/local-data APIs                                 | `~/.lma/`                                                                                        |
-| Desktop app cache/log APIs                                              | `~/.lma/caches/`, `~/.lma/logs/`                                                                 |
 
 Expert history stores routing counts, not prompts or duplicate model weights.
-The defaults configuration is read only when requested by the desktop load policy;
-the CLI does not automatically apply this JSON configuration. The desktop directory
-initialization changes storage locations only, not GUI features or load behavior.
-
-The shared path helper is `lma::models::storage`. No new top-level library export
-is required.
+Browser chat keeps the current session in page memory; export conversations you want to keep before reloading. The browser UI does not import old desktop workspaces.
 
 ## Explicit paths and output artifacts
 
 Explicit caller paths remain authoritative. This includes fetch output roots,
-import/quantization/image outputs, `LMA_EXPERT_CACHE_DIR`, host-selected desktop
-app-directory overrides, and the debug-only `LMA_DESKTOP_TEST_DIR` isolation
-setting. An explicit output may be relative; it is not silently rebased under
+import/quantization/image outputs, `LMA_EXPERT_CACHE_DIR`, and explicit model paths. An explicit output may be relative; it is not silently rebased under
 `~/.lma`. Import receipts, download metadata and atomic-publication temporary
 files stay beside the selected output/store. Registry APIs likewise retain their
 explicit root argument.
@@ -46,21 +35,7 @@ paths. No existing exports are relocated.
 
 ## Existing state stays readable, without migration
 
-The default desktop directory reads a missing individual state/registration file
-from its former OS-specific config location:
-
-- macOS: `~/Library/Application Support/org.lma.app/`
-- Linux: `$XDG_CONFIG_HOME/org.lma.app/`, or `~/.config/org.lma.app/`
-- Windows: `%APPDATA%/org.lma.app/`
-
-This fallback covers settings, preferences, dictation selection, workspace and
-`source-install.json`. Each reader retains its existing size, regular-file and
-format checks. An existing new-location file wins even when invalid or a dangling
-symlink: fallback must not conceal a file requiring repair. Explicit host/test
-directories do not fall back to real user settings. Subsequent saves target the
-selected new directory, never the legacy file. There are **no automatic copies,
-moves, deletions, recursive migrations, or merges**. Legacy files remain present
-and may describe models that are no longer installed.
+Existing native-app settings and workspaces are not deleted or migrated by the browser UI.
 
 Model discovery still searches the legacy desktop data directory's `models/`
 subdirectory, as well as `~/.lma/models`, `./models`, explicit scan roots and
@@ -98,7 +73,7 @@ conversion rather than expecting discovery to download/repair it.
 
 ## Boundaries and remaining exceptions
 
-This policy covers core application state and desktop app-path initialization,
+This policy covers core application state,
 not a relocation of the software installation or operating-system infrastructure:
 
 - Executables, application bundles, launcher entries, source checkouts, Cargo build
@@ -106,7 +81,7 @@ not a relocation of the software installation or operating-system infrastructure
   Source installation registration defaults to `~/.lma/source-install.json`;
   explicit `--config-dir` overrides remain supported. Legacy registrations remain
   readable by the application.
-- Browser chat storage, browser profiles and macOS WebKit data, OS permission
+- Browser chat storage, browser profiles, OS permission
   records, crash reports, swap, GPU/Metal/CUDA driver caches and filesystem caches
   are controlled by the browser, OS or driver. App cache/data overrides are not a
   guarantee that those systems write nothing elsewhere.

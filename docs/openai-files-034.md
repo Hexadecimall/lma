@@ -8,7 +8,7 @@ new documentation disappeared; exact original wording was not recoverable.
 
 `router<S>(&ServeConfig) -> Router<S>` supplies its own state. The CLI managed
 host merges it only for `all`/`openai`, before the JSON generation fallback.
-Embedded desktop/TUI inference routers do not expose these storage operations.
+In-process terminal chat sessions do not expose these storage operations.
 The module independently enforces Bearer authentication. Non-loopback binds
 without an API key deny all Files access; file IDs are not authorization tokens.
 The current authentication model is one local administrator, not multiple tenants.

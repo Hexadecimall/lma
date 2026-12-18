@@ -129,7 +129,7 @@ This does not add new weight formats or multimodal directives.
   explicit host load flags override stored load defaults. Managed Ollama generation
   additionally honors request `options.num_ctx` as a per-resident context override:
   a changed context safely reloads the model, while omission keeps its resident
-  context. Pinned desktop/in-process sessions still require matching context.
+  context. Pinned in-process sessions still require matching context.
   Ollama `num_predict:-1` uses remaining context; omission without a stored output
   limit also uses remaining context. Other API families retain their own defaults.
 
@@ -141,9 +141,4 @@ both forms together. **HTTP FROM accepts installed selectors only**, not local o
 relative paths or URLs. Use the CLI to register local files. See the
 [Ollama API contract](ollama-api.md#administration) for examples and copy behavior.
 
-The lma desktop uses the shared text runtime for named definitions, but has no
-Modelfile creation/editor UI. Its load and generation controls can override stored
-defaults; see [desktop notes](../desktop/ui/README.md#models-and-application-settings).
-Separately, launcher support for external **CLI** clients does not imply external
-desktop-client support: those desktop targets fail closed with setup-required,
-without opening/configuring them. See [client connections](clients.md).
+Use the CLI or the documented HTTP API to create definitions. Browser chat can use installed definitions; it is not a Modelfile editor. See [client connections](clients.md) for separately launched external clients.

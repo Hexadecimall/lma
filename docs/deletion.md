@@ -9,7 +9,7 @@ canonical short commands and flags**. Long syntax belongs under `lma nss ...`.
 
 1. Inspect installed names, IDs, and sources with `lma l` or `lma l -j`.
 2. Unload the selected model with `lma sp -m MODEL` on its running local managed
-   host, or unload it in the desktop app. Stop its use in other processes too.
+   host. Stop its use in other processes too.
 3. Choose an exact label/ID and, when appropriate, an explicit source guard.
 
 **Deletion does not automatically unload anything**, contact an HTTP host, or

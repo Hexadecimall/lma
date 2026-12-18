@@ -64,7 +64,7 @@ executable. A retained backup is for manual recovery, not an automatic downgrade
 No privilege elevation, PATH edits, source-registration rewrite, model changes,
 automatic server restart or termination of other processes is performed. Existing
 servers continue using their loaded executable; the update takes effect on a new
-launch. The CLI updater does not update the desktop companion.
+launch. The browser UI is part of the executable and updates with it.
 
 ### Windows
 

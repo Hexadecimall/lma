@@ -1,37 +1,28 @@
 # lma
 
-Local models with a **native desktop app and built-in browser chat**, GGUF serving/quantization, public GGUF downloads, and local Stable Diffusion 1.5 image generation. The CLI and desktop share the Rust library: text and vision inference use **llama-cpp-2 in-process**; image generation uses Candle. No inference subprocess, `llama-server`, `llama-quantize`, or Ollama daemon is needed.
+**lma is a CLI with a built-in browser UI** for local models. It serves and quantizes GGUF models, downloads public models, and runs local speech and Stable Diffusion 1.5 image generation. Text and vision use llama.cpp in process; no separate inference server or Ollama daemon is required.
 
-Load local GGUF files or compatible models already installed by Ollama in the desktop app, or run `lma s NAME` and visit **http://127.0.0.1:8080/**. Desktop uses Tauri IPC and `lma::desktop::Session` directly, without an HTTP listening socket. Only the explicit `lma f` / `lma nss fetch` command downloads model files; installers never download models. This is a small embedded runner, not a full llama.cpp, Ollama, or Diffusers replacement.
+Run `lma s` and open **http://127.0.0.1:8080/**, or use `lma c NAME` for terminal chat. No native desktop app or separate frontend install is needed.
 
 ## Build and install
 
-### Install CLI from source (desktop opt-in)
-
-From a complete checkout, with prerequisites installed:
+### Install the CLI from source
 
 ```sh
-# macOS / Linux: preview, then build/install only the CLI for the current user
+# macOS / Linux
 sh install/install.sh --dry-run
 sh install/install.sh
-# Optional: build/install CLI + native desktop
-sh install/install.sh --desktop
-# Updates also default to CLI only; add --desktop to update both
 sh install/install.sh --update
 ```
 
 ```powershell
-# Windows (PowerShell)
+# Windows
 powershell -File install/install.ps1 --dry-run
 powershell -File install/install.ps1
-# Optional CLI + desktop installation or update
-powershell -File install/install.ps1 --desktop
-powershell -File install/install.ps1 --update --desktop
+powershell -File install/install.ps1 --update
 ```
 
-These wrappers use the Python installer to build **only the CLI by default**, including `--update`, with locked release dependencies, a shared cached `target` directory, and **two Cargo jobs** by default. `--desktop` explicitly opts into building/installing both components for that invocation; saved or legacy desktop registrations do not opt future runs in. CLI-only runs leave existing desktop apps, bundles and launchers unchanged and need no Tauri/webview dependencies. No elevation, `sudo`, toolchain installation, PATH edits, or model downloads. macOS defaults to Metal; CLI-only `--cpu` omits explicit GPU features but may retain implicit llama Metal on Apple Silicon. Linux/Windows default to CPU; opt into `--cuda` or `--vulkan` with the matching SDK and driver. With `--desktop`, macOS requires Metal and installs `~/Applications/lma.app`, ad-hoc signed when `codesign` is available—not Developer ID signed or notarized.
-
-See **[installation, prerequisites, updates, and recovery](install/INSTALL.md)** for platform dependencies, install locations, build controls, and Windows staging. Rust must support **edition 2024**; native builds need a C/C++ compiler, CMake, and **libclang** for bindgen. Desktop additionally needs the platform webview dependencies and, on macOS, a working Metal compiler. Initial dependency downloads and native compilation can take a while.
+The installer builds the `lma` executable with the browser UI embedded. It uses locked dependencies, the checkout's build cache, and two Cargo jobs by default. It does not request elevation, edit PATH, or download models or toolchains. macOS defaults to Metal; Linux and Windows default to CPU, with `--cuda` and `--vulkan` available when the matching SDK and driver are installed. See the [installation guide](install/INSTALL.md) for prerequisites, packaging, and recovery.
 
 ### Direct builds
 
@@ -61,7 +52,6 @@ cargo build --locked --release --no-default-features --features vision # Vision 
 cargo build --locked --release --features metal    # Explicit Metal, including Candle
 cargo build --locked --release --features cuda     # NVIDIA; CUDA toolkit required
 cargo build --locked --release --features vulkan   # Vulkan for text/vision, not Candle
-cargo build --locked --release --manifest-path desktop/Cargo.toml # Native desktop
 ```
 
 Direct Cargo release builds (without an explicit target) produce `target/release/lma`; use the appropriate binary path below if not installed. Add the same GPU feature to `cargo install --path .` for a GPU installation. Optional, default-enabled features are `vision` (`llama-cpp-2/mtmd`), `image-gen` (Candle, tokenizers, and PNG output), and `speech` (Candle Whisper and WAV decoding/resampling). With defaults disabled, enable the required features explicitly; image/transcription help and dry-run remain available without their backends.
@@ -69,8 +59,6 @@ Direct Cargo release builds (without an explicit target) produce `target/release
 The explicit `metal` and `cuda` features enable the corresponding llama.cpp backend and, when `image-gen` or `speech` is enabled, Candle backend. **On Apple Silicon, llama-cpp-2's target dependency enables Metal even with root `--no-default-features`.** That flag removes vision/image generation/speech, not necessarily GPU support. Implicit llama.cpp Metal does not enable Candle Metal; use the explicit `metal` feature for that.
 
 **Serving defaults to all GPU layers when Metal, CUDA, Vulkan, or ROCm is compiled in, otherwise CPU.** See [Linux/Windows GPU builds and validation](docs/gpu-backends.md). `config::default_gpu_layers` also recognizes implicit Apple Silicon Metal. This is a compiled-backend policy, not a hardware/memory-fit guarantee: unavailable hardware can cause loading to fail. Root hosting flag `-g cpu` explicitly disables all model, KV/compute, and projector offload; `-g all` or a count requests GPU layers. Image generation has its own `-de auto` policy: try compiled CUDA, then Metal, then CPU; use `-de cpu` to force CPU there.
-
-Desktop is a **standalone Cargo package**, using `desktop/Cargo.toml` and `desktop/Cargo.lock`, not a root workspace member. It enables vision/image generation/speech and adds Metal on macOS; Linux/Windows use CPU unless built with `--features cuda` or `--features vulkan`. Its default `custom-protocol` feature enables `tauri/custom-protocol` so a plain Cargo build embeds the UI. If disabling desktop defaults, retain `--features tauri/custom-protocol`. Direct desktop builds normally output to `desktop/target/release/`; set `CARGO_TARGET_DIR` to share artifacts with root builds, as the installer and CI do.
 
 ## Quick start
 
@@ -125,7 +113,7 @@ Explicit JSON preserves the existing list (`{models, warnings}`), transcript, an
 standalone CLI after size/SHA-256 verification. `lma u -v VERSION` selects a stable
 release without allowing downgrades; `-d` is a completely local preview. Long
 syntax is `lma nss update --check` / `--version VERSION`. It does not build source,
-restart servers, update desktop, or silently replace GPU builds with CPU builds.
+restart servers or silently replace GPU builds with CPU builds.
 Windows stages verified bytes for manual post-exit replacement. Private release
 access needs `GH_TOKEN` or `GITHUB_TOKEN`; no token is printed/saved. There are no
 published releases yet, and publishing is blocked until the owner supplies the
@@ -147,11 +135,11 @@ lma l -dr /path/to/models                 # Additional GGUF folder; repeatable
 lma l -o /path/to/ollama/models           # Explicit Ollama store
 ```
 
-Read-only discovery scans `~/.lma/models`, `./models`, `LMA_MODELS` (one directory), the desktop app-data `models` folder, LM Studio folders (`LM_STUDIO_MODELS`, `~/.lmstudio/models`, `~/.cache/lm-studio/models`), and one Ollama store. Ollama precedence is root `-o` (NSS `--ollama-dir`), then `OLLAMA_MODELS`, then the user's `.ollama/models`. No daemon, network requests, model loading, downloads, or filesystem writes. Scans use the existing bounded GGUF/manifest discovery and skip projectors and incomplete downloads. Empty results succeed; warnings appear on stderr, or in `warnings` with `-j` (NSS `--json`). `-d` (NSS `--dry-run`) previews options without scanning.
+Read-only discovery scans `~/.lma/models`, `./models`, `LMA_MODELS` (one directory), legacy app-data `models` folders, LM Studio folders (`LM_STUDIO_MODELS`, `~/.lmstudio/models`, `~/.cache/lm-studio/models`), and one Ollama store. Ollama precedence is root `-o` (NSS `--ollama-dir`), then `OLLAMA_MODELS`, then the user's `.ollama/models`. No daemon, network requests, model loading, downloads, or filesystem writes. Scans use the existing bounded GGUF/manifest discovery and skip projectors and incomplete downloads. Empty results succeed; warnings appear on stderr, or in `warnings` with `-j` (NSS `--json`). `-d` (NSS `--dry-run`) previews options without scanning.
 
 On a terminal, model listings adapt to its width: wide windows show a table with shortened long cells; narrow windows show wrapped entries. Use `-j` for full names, paths, and exact byte sizes. Piped listings retain the stable, untruncated `NAME`, `SOURCE`, `SIZE`, `MODEL` text layout.
 
-Lma-owned persistent settings, caches and models now default to **`~/.lma/`**; legacy desktop state remains readable without automatic moves. See the [storage policy](docs/storage.md). `~/.lma/models` is lma's default download and model-registry location. Ollama and LM Studio keep their own stores; listing or registering an external model does not copy it into `~/.lma` or transfer ownership. A registry alias can point at external/shared weights, so removing an alias is not a promise that its weights are deleted. Explicit output/store options still select their documented locations.
+Lma-owned persistent settings, caches and models now default to **`~/.lma/`**; legacy model locations are still discovered without moving files. See the [storage policy](docs/storage.md). `~/.lma/models` is lma's default download and model-registry location. Ollama and LM Studio keep their own stores; listing or registering an external model does not copy it into `~/.lma` or transfer ownership. A registry alias can point at external/shared weights, so removing an alias is not a promise that its weights are deleted. Explicit output/store options still select their documented locations.
 
 ## Delete installed models
 
@@ -162,7 +150,7 @@ lma d MODEL -s lma -y          # Explicit source guard; skip confirmation
 ```
 
 Deletion can permanently remove model files. **Unload the selected model first**
-with `lma sp -m MODEL` or the desktop app, and stop its use in other processes.
+with `lma sp -m MODEL`, and stop its use in other processes.
 Deletion never unloads models or contacts a host for you. Non-terminal stdin
 requires `-y`; piping `yes` is not confirmation. `-s lma|ollama|lm-studio` guards
 the source; `-o DIR` selects an Ollama store, not a source. `-d` does **not** resolve
@@ -292,35 +280,16 @@ lma s -p model.gguf -a all
 
 Root `-a all|openai|anthropic|ollama` (NSS `--api`) controls routes. `lma s -ct PRESET` (NSS `serve --client`) prints a recipe, without launching clients or editing configuration/credentials. Separately, the terminal launcher's supported external CLI targets can start owned local-provider sessions; external desktop-client targets fail closed with setup-required and are not opened/configured. When API selection is omitted, Claude Code selects Anthropic; Codex/Zed/VS Code/OpenCode select OpenAI; default/custom select all. Explicit API selection wins. See **[client setup and limits](docs/clients.md)** for exact configuration, authentication, and version caveats. Function calls/results are supported protocol data; **HTTP clients execute tools and enforce permissions; HTTP inference never executes them**. Separately, **[ACP mode](docs/acp.md)** provides LMA’s own coding tools with client permission requests. Local model quality/context still determines whether coding-agent workflows are useful; no installed-client end-to-end certification is claimed.
 
-## Desktop and browser chat
+## Browser chat
 
-Launch the installed desktop app, or `cargo run --locked --manifest-path desktop/Cargo.toml`. The desktop has its own chat-first interface in `desktop/ui/`: saved conversations in the sidebar, a full-page **Models** library, and an inline conversation inspector for generation/settings/export. There are no mandatory model or settings dialogs at startup. It automatically scans lma model folders and the installed Ollama store, showing a searchable model list with source labels and sizes. Select a model once; after a successful load, the app remembers and restores that selection on the next launch, including its projector, Ollama store, GPU layers, and context size. A failed restore leaves the model library available with an error, without an automatic retry loop. With no saved selection, the app never arbitrarily loads a large model just because it was discovered.
+Start `lma s` and open **http://127.0.0.1:8080/** (or the configured host and port). Choose an installed model in the browser, or preload one with `lma s NAME`. For a local file, use `lma s -p model.gguf`. The UI is served by the same process as the HTTP API; no npm install, CDN, or separate frontend server is required. If you restrict API profiles, keep the OpenAI routes enabled for browser chat.
 
-The model library has **Rescan**, GPU/context controls, and optional manual file/Ollama import. The header's quick switch changes models without leaving chat. `auto` follows the shared compiled-backend default. Discovery reads bounded directory/manifest data and four-byte GGUF headers; it does not load weights, copy files, download models, or require an Ollama daemon. Corrupt/unsupported entries are skipped with scan warnings. Discovery identifies GGUF files, not guaranteed architecture compatibility.
-
-Local search locations are `LMA_MODELS` when set, the app-data `models/` directory, and `models/` under the current working directory, registered source checkout, and build checkout. Discovery also includes `~/.lma/models/`, the fixed CLI fetch destination. Downloads never default to the working directory; use `lma f QUERY -o .` to request it explicitly. The normal Ollama store follows `OLLAMA_MODELS`, then the home `.ollama/models` directory; a remembered custom store is scanned too. Custom paths outside scanned folders remain available as the previous selection. No whole-disk scan is performed.
-
-The desktop bridge calls the same Rust inference, validation, limits, and model/file-resolution code as the CLI; it is not a separate inference engine or a shell around `lma s`.
-
-Browser mode remains available: start `lma s model.gguf`, then open **http://127.0.0.1:8080/** (or your configured host/port). The CLI owns model selection in browser mode; desktop model loading and source updates are not exposed as public HTTP routes. The browser keeps its existing, separate UI in `src/runtime/ui/`; this desktop redesign does not change the CLI, inference behavior, or browser interface. Both frontends are embedded: no frontend build, npm install, CDN, or separate UI server. Desktop uses Enter to send and Shift+Enter for a newline; Ctrl/Cmd+Enter also sends. Browser mode keeps its existing Ctrl/Cmd+Enter shortcut. Replies arrive whole, not streamed.
-
-- **Quiet interface:** concise controls and status, with no tutorial panels or routine success notifications. Detailed usage lives here rather than alongside every interaction.
-- **Coding-oriented chat:** optional coding-instructions preset and custom system prompt; Markdown rendering with fenced code blocks, language labels, and code copy/download controls. The preset is prompt text only, not an execution agent.
-- **Conversations:** search, rename, and delete saved desktop chats in the sidebar; edit a user turn or regenerate a reply as a new branch without changing the original. Drafts and chat history survive desktop restarts. Export Markdown or JSON; copy/download individual responses. Typing uses a lightweight update path without repeatedly cloning/decoding unrelated image history.
-- **Controls:** max output tokens (UI default **128**, API default 256), temperature, top-p, and optional seed; response token counts, elapsed time, and output-limit notices. Stop cancels the browser request; the server may still be finishing work. Failed/stopped requests preserve the draft and attachments for retry.
-- **Chat or raw completion:** chat sends history through `/v1/chat/completions`, preferring the model's embedded template. Missing/unusable templates automatically fall back to a recognized special-token format or plain role-labeled text, so compatible base/edit GGUFs no longer fail solely because they lack a chat template. Raw mode still sends only the exact composer text to `/v1/completions`—no history, system/coding prompt, or images. Desktop dispatches through IPC to the shared core; browser mode uses HTTP.
-- **Image input:** attach PNG/JPEG files for a compatible vision model/projector. Request limits include images in conversation history; this is image understanding, not image generation.
-- **Browser API keys:** if started with `-ay KEY` (NSS `--api-key KEY`), enter the key in Settings. It is sent only to the same server and excluded from exports. The page and static assets remain public; API calls remain authenticated. Desktop's trusted in-process bridge does not require an HTTP API key.
-
-**Desktop storage:** conversations, drafts, attached images, system instructions, and generation settings are autosaved locally in `desktop-workspace.json` under the app-config directory (on macOS, `~/Library/Application Support/org.lma.app/`). Saves are bounded to 64 MiB, validated, and published atomically; Unix files use private permissions. Save errors remain visible and keep the working data in the window rather than discarding it. Autosave is debounced; closing/termination before a pending save completes can lose the latest edits. Model selection remains in the separate `model-preferences.json`. These are local plaintext files, not encrypted storage; remove conversations or the workspace file if you do not want them retained. No API key is stored in the desktop workspace.
-
-**Browser storage is unchanged:** conversations, drafts, attachments, generation settings, and API keys remain in the page's memory; reloading loses them. Export explicitly to keep a copy. Exports can contain sensitive prompts/images. Neither interface provides streaming, tool calling, code/test execution, or an image-generation UI/HTTP endpoint. Model output is unverified; review code before running it yourself.
-
-### Explicit source updates
-
-For a source-installed app, the desktop update button starts a **user-confirmed source rebuild**, not an unattended “latest version” check or a signed binary updater. It requires the registered checkout, build tools, and `ghx`. The updater refuses dirty tracked/untracked files and any origin other than `https://github.com/Hexadecimall/lma.git`, then uses `ghx pull origin` (fast-forward only) on the current branch. Both locked release builds and packaging must succeed before installed files are replaced. A successful pull is not undone if compilation fails; existing installed binaries remain intact on build failure.
-
-The app checks update registration first, then cancels active requests and unloads the model before starting the source build; restart manually after success. On Windows, close the app/CLI and use the external PowerShell installer; locked executables may require a staged update via `--apply-staged`. There is no automatic download, background update, release-signature verification, or automatic relaunch. See [the installer guide](install/INSTALL.md) for exact commands, trust assumptions, rollback limits, and recovery. Installation and explicitly requested updates run build/tool subprocesses; **inference does not**.
+- **Chat:** Enter sends; Shift+Enter inserts a newline. Replies stream when supported; Stop cancels the browser request. Responses support Markdown and fenced code blocks.
+- **Raw completion:** Sends the composer text without chat history, system instructions, or images. Chat mode uses the model's template or a compatible fallback.
+- **Vision:** Attach PNG/JPEG files with a compatible model and projector. This is image input, not browser image generation.
+- **Dictation:** Start the server with `-st nemotron` or `-st DIR` and allow browser microphone access. Transcription goes into the draft, not directly into a chat request.
+- **Storage:** Conversations and drafts are kept in page memory. Export before reloading if you want to keep a copy. Exports may contain sensitive prompts or attachments.
+- **Authentication:** If you start the server with `-ay KEY`, enter the key in browser Settings. The page remains accessible without the key; API calls require it. Keep the server on loopback unless you have configured authentication and suitable network protections.
 
 ## Serve and installed Ollama models
 
@@ -470,7 +439,7 @@ With `-ay KEY` (NSS `--api-key KEY`), add `-H 'Authorization: Bearer YOUR_KEY'` 
 
 HTTP generation selects only installed models (or the explicit startup model's ID); unknown model names and filesystem paths never cause implicit downloads or arbitrary file loads. Streaming host leases persist until the response body is done, preventing unsafe model switches/unloads during a stream.
 
-OpenAI chat accepts `system`, `developer` (mapped to system), `user`, and `assistant` roles, plus matched `tool` results. **A missing chat template no longer blocks chat.** The default root `-ce auto` (NSS `--chat-template auto`) prefers a usable embedded GGUF template, otherwise detects Llama 3, Gemma/Gemma4, ChatML/Phi 4, or Phi 3 signatures using exact special/control tokens, and finally falls back to plain `System:`, `User:`, `Assistant:` conversation formatting. Formatting is shared by desktop, TUI, hosted APIs, and token counting; raw completions remain unchanged. A warning is logged once per model when compatibility formatting is used.
+OpenAI chat accepts `system`, `developer` (mapped to system), `user`, and `assistant` roles, plus matched `tool` results. **A missing chat template no longer blocks chat.** The default root `-ce auto` (NSS `--chat-template auto`) prefers a usable embedded GGUF template, otherwise detects Llama 3, Gemma/Gemma4, ChatML/Phi 4, or Phi 3 signatures using exact special/control tokens, and finally falls back to plain `System:`, `User:`, `Assistant:` conversation formatting. Formatting is shared by terminal chat, hosted APIs, and token counting; raw completions remain unchanged. A warning is logged once per model when compatibility formatting is used.
 
 Override with root `-ce plain` (NSS `--chat-template plain`), `native` (strict embedded-template-only), the lma `gemma4` unified formatter, or a pinned llama.cpp built-in name such as `chatml`, `llama3`, `gemma`, `mistral-v7`, or `gpt-oss`. For example: `lma c -o MODEL -ce plain`. Explicit choices fail visibly rather than silently switching formats. This removes a metadata limitation, **not model training or architecture limitations**: base/edit models may echo prompts, continue conversations, or ignore instructions/tools; incompatible weight formats are still unsupported.
 
@@ -513,11 +482,11 @@ For `/v1/chat/completions`, each user message may have string `content` plus `"i
 
 `data:image/jpeg;base64,...` also works. Image parts must precede all nonempty text parts; interleaved images after text are **rejected, not reordered**. The `images` attachments precede content parts. Only `user` messages may contain images.
 
-`/api/chat` accepts stateless `messages` (string `content`, optional raw-base64 user `images`) and client-executed function tools with object-valued arguments. `/api/generate` accepts `prompt`, optional `system`/`images`, and `raw:false` (chat-template formatting) or `raw:true` (exact text, no system/images). In the CLI HTTP host, `model` can select another installed model; omission uses the current model. In-process desktop/TUI sessions remain explicitly selected.
+`/api/chat` accepts stateless `messages` (string `content`, optional raw-base64 user `images`) and client-executed function tools with object-valued arguments. `/api/generate` accepts `prompt`, optional `system`/`images`, and `raw:false` (chat-template formatting) or `raw:true` (exact text, no system/images). In the CLI HTTP host, `model` can select another installed model; omission uses the current model. Terminal chat remains an explicitly selected in-process session.
 
 **Both Ollama generation routes default to `stream:true`**, returning newline-delimited JSON (`application/x-ndjson`), not SSE. Send explicit `stream:false` for one JSON response; this is required for clients relying on the older lma default. Records carry `model`, UTC `created_at`, `message` (chat) or `response` (generate), and `done`; the successful terminal record adds `done_reason`, real token counts, and measured `total_duration`. Unavailable phase timings are omitted. Ollama handler/auth errors use `{"error":"message"}`; errors after streaming headers arrive as NDJSON error records without a successful terminal record. There is no `[DONE]` sentinel.
 
-Supported `options` are `num_predict` (positive or `-1` for remaining context), `temperature`, `top_p`, `seed`, and `num_ctx`; managed chat/generate requests can safely reload to a new context, while pinned sessions require a matching context. Sampling/output defaults match the `/v1` fields above unless supplied by the selected definition; explicit request options win. Non-raw requests also apply its default system prompt and initial messages; explicit system instructions override `SYSTEM`, and `system:""` clears it in `/api/generate`. The HTTP host accepts `keep_alive` seconds/duration strings, `0` for unloading after completion, or `-1` for indefinite residency. It switches installed models by request name; active response leases prevent unsafe unloads. In-process desktop/TUI sessions remain explicitly selected. JSON/schema `format`, separate thinking output/control, unknown fields, and other Ollama options are rejected rather than silently applied (`think:false` only requests no separate thinking channel). Tool output is constrained and buffered until validation. See **[the Ollama API contract](docs/ollama-api.md)** for wire examples, discovery omissions, lifecycle, tools, and errors. This is a compatibility subset, not a full Ollama daemon or universal dense/MoE model-support claim.
+Supported `options` are `num_predict` (positive or `-1` for remaining context), `temperature`, `top_p`, `seed`, and `num_ctx`; managed chat/generate requests can safely reload to a new context, while pinned sessions require a matching context. Sampling/output defaults match the `/v1` fields above unless supplied by the selected definition; explicit request options win. Non-raw requests also apply its default system prompt and initial messages; explicit system instructions override `SYSTEM`, and `system:""` clears it in `/api/generate`. The HTTP host accepts `keep_alive` seconds/duration strings, `0` for unloading after completion, or `-1` for indefinite residency. It switches installed models by request name; active response leases prevent unsafe unloads. Terminal chat remains an explicitly selected in-process session. JSON/schema `format`, separate thinking output/control, unknown fields, and other Ollama options are rejected rather than silently applied (`think:false` only requests no separate thinking channel). Tool output is constrained and buffered until validation. See **[the Ollama API contract](docs/ollama-api.md)** for wire examples, discovery omissions, lifecycle, tools, and errors. This is a compatibility subset, not a full Ollama daemon or universal dense/MoE model-support claim.
 
 With a compatible vision server running, encode a local file on the client and send it without a giant inline payload:
 
@@ -603,7 +572,7 @@ Root transcription flags are `-m MODEL`, `-a AUDIO`, `-l LANGUAGE`, `-t THREADS`
 
 The default-enabled `speech` feature runs Candle Whisper in process. Supply a local Hugging Face Whisper directory with `config.json`, `tokenizer.json`, and `model.safetensors`—not a whisper.cpp `.bin` or chat GGUF. No automatic downloads. WAV input supports PCM16/float32 mono/stereo, 8–192 kHz, up to 30 minutes/512 MiB. Use root `-g off` (NSS `--gpu off`) for CPU; explicit GPU requests fail instead of silently falling back.
 
-Desktop dictation uses the microphone button or **Ctrl/Cmd+Shift+D**. Select an installed compatible speech model, or enter a Hugging Face repository, inspect its files/revision/size, then explicitly install it. There is no fixed speech-model download preset. The app saves the selection, not recordings. Audio stays local, is capped at 120 seconds, and transcription is appended to the draft without sending. Microphone permission is required. **Real speech transcription and native microphone capture are not yet end-to-end verified.** See [model support](docs/model-support.md) for limits and build requirements.
+Browser dictation uses the server's speech model: start `lma s -st nemotron` (or `-st DIR`), open the browser UI, and use its microphone button. The browser must grant microphone access. Recognized text is inserted into the draft. See [model support](docs/model-support.md) for setup and limits.
 
 ## Local image generation
 
@@ -738,34 +707,12 @@ Help is local, never upstream help. The old executable wrapper's full feature pa
 
 ## Development
 
-`llama-cpp-2` and `llama-cpp-sys-2` are pinned to **0.1.160** and locally patched through both root and desktop Cargo manifests for the native expert-cache ABI extension; see [vendor provenance and update notes](vendor/README.md). Candle core/transformers are pinned to **0.11.0**, with Axum/Tokio for HTTP and Serde for configuration/request data. Native build prerequisites apply to Rust tests too. UI tests use Node's built-in test runner, with no npm dependencies. Use `ghx` for source-control commands, including the explicit updater's clean-check/fast-forward flow.
+The Rust CLI and server live under `src/`, with browser assets embedded from `src/runtime/ui/`. Native text and vision use the [locally patched llama.cpp bindings](vendor/README.md). Use `ghx` for version control.
 
 ```sh
-cargo check --locked --no-default-features --all-targets
-cargo test --locked --no-default-features
-cargo check --locked --manifest-path desktop/Cargo.toml --all-targets
-node --test tests/chat_ui.mjs tests/desktop_ui.mjs
-python3 -B -m unittest discover -s install -p 'test_*.py' -v
-# Optional broader local validation (default vision/image-gen features):
-cargo test --locked
-cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --no-default-features --lib --test cli
+node --test tests/chat_ui.mjs
+python3 -B -m unittest discover -s install -p test_install.py
 ```
 
-For a bounded **native macOS launch check**, build the debug app into the shared target directory and run the smoke test:
-
-```sh
-cargo build --locked --manifest-path desktop/Cargo.toml --target-dir target --bin lma-desktop -j 2
-cargo test --locked --manifest-path desktop/Cargo.toml --target-dir target --bin lma-desktop -j 2
-python3 -B tests/desktop_launch.py
-python3 -B tests/desktop_launch.py --exercise # Two launches: real WebKit UI + local save/restore
-```
-
-The launch test briefly opens the actual app, checks for its on-screen WindowServer window, frontend-to-Rust IPC readiness, and completed model discovery, then terminates its test process. It uses the debug-only `LMA_DESKTOP_TEST_DIR` override to isolate app data/preferences, so it cannot auto-load a user's remembered model. It needs a logged-in macOS graphical session and Swift, but no Accessibility or Screen Recording permission. Logs go to `target/desktop-launch.log`. The optional `--exercise` mode checks actual WebKit navigation, model search, safe code/HTML rendering, normal/narrow-window geometry, and conversation/draft/settings persistence across two native launches. Debug-only probe commands are disabled unless explicitly opted into the isolated test mode, and excluded from release builds. This is not pixel inspection or a real-model test; it does not install, update, or download anything.
-
-[Cross-platform CI](.github/workflows/ci.yml) defines no-default core checks/tests and a locked desktop check (including test targets) on `macos-latest`, `windows-latest`, and `ubuntu-24.04`. Linux/Windows use CPU; macOS desktop enables Metal and Apple Silicon core retains implicit Metal. Root and desktop share a cached Cargo target directory, keyed on both lockfiles. CI also runs Node UI tests on all three platforms and isolated Python installer tests on Linux/macOS; the POSIX fake-tool fixtures simulate Windows paths/replacement failures rather than performing a native Windows installation.
-
-This matrix does **not** exercise CUDA, real-model inference, GPU memory fit/performance, default-feature core runtime tests, native webview interaction, desktop test execution, release packaging/signing, or a live source update. A desktop `cargo check` is not a linked release build or an app-launch test. Workflow definitions are intended coverage, not evidence that CI has already passed.
-
-Implementation references: [shared Rust library](src/lib.rs), [in-process desktop session](src/desktop.rs), [desktop host](desktop/src/main.rs), [source installer](install/INSTALL.md), [desktop UI](desktop/ui/README.md), [desktop storage](desktop/src/workspace.rs), [browser UI](src/runtime/ui/chat.js), [public web assets](src/runtime/web.rs), [fetch](src/fetch/mod.rs), [image generation](src/runtime/imagegen.rs), [model resolution](src/models.rs), [dry-run dispatch](src/runtime/mod.rs), [inference/cache/fallback](src/runtime/inference.rs), [vision](src/runtime/vision.rs), and [HTTP schemas/limits](src/runtime/server.rs). CLI/configuration lives in `src/cli/` and `src/config.rs`; quantization safeguards in `src/runtime/quantize.rs`.
-
-Model-free tests cover parsing, fixtures, policies, mocked HTTP inference, browser behavior, and image-generation validation/output safeguards; they are not a substitute for real GGUF/projector, SD1.5, and GPU checks on your hardware. These examples are usage instructions, not a claim that real-model performance, paging recovery, or GPU behavior was validated.
+See [cross-platform CI](.github/workflows/ci.yml) and the [GPU backend guide](docs/gpu-backends.md) for portability coverage. The old native desktop source is retained for reference, but is not part of the supported install or release path.
