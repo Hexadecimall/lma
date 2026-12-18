@@ -37,7 +37,12 @@ if name in ("glslc", "glslc.exe") and os.environ.get("FAKE_GLSLC_FAIL"):
     sys.exit(7)
 if name == "cmake" and "-S" in sys.argv:
     source = pathlib.Path(sys.argv[sys.argv.index("-S") + 1])
-    assert "find_package(Vulkan REQUIRED COMPONENTS glslc)" in (source / "CMakeLists.txt").read_text()
+    probe = (source / "CMakeLists.txt").read_text()
+    assert "find_package(Vulkan REQUIRED COMPONENTS glslc)" in probe
+    assert "find_package(SPIRV-Headers CONFIG REQUIRED)" in probe
+    if os.environ.get("FAKE_SPIRV_FAIL"):
+        print("Could not find SPIRV-Headers", file=sys.stderr)
+        sys.exit(8)
     if os.environ.get("FAKE_VULKAN_FAIL"):
         print("Could NOT find Vulkan (missing: Vulkan_LIBRARY Vulkan_INCLUDE_DIR)", file=sys.stderr)
         sys.exit(6)
@@ -382,6 +387,7 @@ class InstallerTests(unittest.TestCase):
         for failure, detail in (
             ("FAKE_GLSLC_FAIL", "glslc cannot run"),
             ("FAKE_VULKAN_FAIL", "Vulkan_LIBRARY"),
+            ("FAKE_SPIRV_FAIL", "SPIRV-Headers"),
         ):
             for system in ("Linux", "Windows"):
                 with self.subTest(failure=failure, system=system):

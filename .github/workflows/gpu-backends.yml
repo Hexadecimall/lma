@@ -74,7 +74,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y build-essential cmake ninja-build clang libclang-dev libvulkan-dev glslc mesa-vulkan-drivers vulkan-tools
+          sudo apt-get install --no-install-recommends -y build-essential cmake ninja-build clang libclang-dev libvulkan-dev glslc spirv-headers mesa-vulkan-drivers vulkan-tools
           python3 - <<'PY'
           import os
           from pathlib import Path

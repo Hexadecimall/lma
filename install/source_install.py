@@ -88,8 +88,8 @@ def require_vulkan(system):
         "Install the Vulkan SDK/development packages with headers, loader link library and glslc. "
         "On Windows set VULKAN_SDK to the SDK root (Bin/glslc.exe, Include, Lib), "
         "or put glslc on PATH and make the SDK discoverable by CMake. "
-        "On Linux install Vulkan development headers/loader and glslc (for example "
-        "libvulkan-dev and glslc on Debian/Ubuntu). A compatible GPU driver is also required; "
+        "Install SPIR-V Headers as well (on Debian/Ubuntu: libvulkan-dev, glslc, spirv-headers). "
+        "A compatible GPU driver is also required; "
         "the installer does not download toolchains or validate GPU availability."
     )
     # Match FindVulkan's SDK-first lookup; do not confuse the runtime DLL with
@@ -118,7 +118,11 @@ def require_vulkan(system):
             (probe / "CMakeLists.txt").write_text(
                 "cmake_minimum_required(VERSION 3.19)\n"
                 "project(lma_vulkan_check LANGUAGES C CXX)\n"
-                "find_package(Vulkan REQUIRED COMPONENTS glslc)\n",
+                "find_package(Vulkan REQUIRED COMPONENTS glslc)\n"
+                "if(DEFINED ENV{VULKAN_SDK})\n"
+                '  list(APPEND CMAKE_PREFIX_PATH "$ENV{VULKAN_SDK}")\n'
+                "endif()\n"
+                "find_package(SPIRV-Headers CONFIG REQUIRED)\n",
                 encoding="utf-8",
             )
             run(

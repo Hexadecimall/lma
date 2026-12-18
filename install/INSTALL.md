@@ -168,9 +168,9 @@ completed package; the normal project `target/` build cache may still change.
   native build tools find their environment.
 - **CUDA (Linux/Windows only):** a compatible NVIDIA driver and CUDA toolkit,
   including `nvcc` on PATH. CUDA selection and feature forwarding are unchanged.
-- **Vulkan (Linux/Windows only):** `glslc`, Vulkan SDK/development headers and the
-  loader link library, plus a compatible GPU driver at runtime. Debian/Ubuntu
-  examples: `libvulkan-dev glslc` (and your vendor's Vulkan driver). Other
+- **Vulkan (Linux/Windows only):** `glslc`, Vulkan SDK/development headers, the
+  loader link library, and the SPIR-V Headers CMake package, plus a compatible GPU
+  driver at runtime. Debian/Ubuntu examples: `libvulkan-dev glslc spirv-headers` (and your vendor's Vulkan driver). Other
   distributions use different names. On Windows, install the Vulkan SDK explicitly
   and set `VULKAN_SDK` to its root, e.g. `C:\VulkanSDK\1.x.y.z`; the native x64 SDK
   layout is `Bin\glslc.exe`, `Include\vulkan\...` and `Lib\vulkan-1.lib`.
@@ -179,8 +179,8 @@ completed package; the normal project `target/` build cache may still change.
   The check searches `VULKAN_SDK/Bin/glslc.exe` (also `bin/glslc.exe`) before PATH;
   Linux SDKs use `VULKAN_SDK/bin/glslc`. A compiler on PATH is also supported.
   It runs `glslc --version`, then a temporary CMake project with
-  `find_package(Vulkan REQUIRED COMPONENTS glslc)`, matching llama.cpp's discovery
-  of the native SDK headers/loader rather than assuming library paths. CMake also
+  `find_package(Vulkan REQUIRED COMPONENTS glslc)` and
+  `find_package(SPIRV-Headers CONFIG REQUIRED)`, matching llama.cpp's SDK discovery. CMake also
   needs a working native C/C++ compiler and honors its usual SDK/search environment.
   Failed discovery stops before application builds/publication, with manual setup
   instructions; temporary probe files are removed. This is a development-toolchain

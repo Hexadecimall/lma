@@ -2,8 +2,9 @@ cmake_minimum_required(VERSION 3.19)
 cmake_policy(SET CMP0114 NEW)
 cmake_policy(SET CMP0116 NEW)
 if (POLICY CMP0147)
-    # Parallel build custom build steps
-    cmake_policy(SET CMP0147 NEW)
+    # Visual Studio can start the ExternalProject install rule before its
+    # configure/build rules finish. Keep custom steps ordered for this generator.
+    cmake_policy(SET CMP0147 OLD)
 endif()
 
 find_package(Vulkan COMPONENTS glslc REQUIRED)

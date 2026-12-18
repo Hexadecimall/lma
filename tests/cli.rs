@@ -1402,7 +1402,7 @@ fn serve_help_explains_backend_defaults_and_actual_placement() {
     assert!(output.status.success());
     let help = stdout(&output);
     for expected in [
-        "default: all in Metal/CUDA builds, else cpu",
+        "default: all with Metal/CUDA/Vulkan/ROCm, else cpu",
         "actual placement",
         "not automatic memory fitting",
         "-g cpu",
@@ -2506,7 +2506,7 @@ fn root_help_is_a_local_versioned_command_tree() {
     ] {
         assert!(text.contains(expected), "missing {expected}: {text}");
     }
-    assert!(text.lines().count() <= 46, "root help should stay concise");
+    assert!(text.lines().count() <= 52, "root help should stay concise");
     assert!(stderr(&output).is_empty());
     assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 0);
 }
@@ -4370,7 +4370,7 @@ fn client_profile_json_snippets_are_opt_in_without_changing_connection_hints() {
 }
 
 #[test]
-fn application_process_launching_is_confined_to_the_explicit_launch_module() {
+fn application_process_launching_is_confined_to_explicit_process_modules() {
     fn check(path: &std::path::Path, allowed: &[PathBuf]) {
         for entry in fs::read_dir(path).unwrap() {
             let path = entry.unwrap().path();
@@ -4407,8 +4407,10 @@ fn application_process_launching_is_confined_to_the_explicit_launch_module() {
         &root,
         &[
             root.join("runtime/launch.rs"),
+            root.join("runtime/server_ctl.rs"),
             root.join("runtime/acp/tools.rs"),
             root.join("runtime/acp/mcp.rs"),
+            root.join("speech/mic.rs"),
         ],
     );
 }

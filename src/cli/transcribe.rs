@@ -335,7 +335,7 @@ mod tests {
                 panic!("expected transcription help")
             };
             assert_eq!(help, HELP);
-            assert!(help.contains("lma t -m DIR -a AUDIO.wav -l en -t 2 -g off -j -d"));
+            assert!(help.contains("lma t -m DIR -a AUDIO.wav -l en -t 4 -g on -j -d"));
             assert!(help.contains("lma nss transcribe --model DIR --audio AUDIO.wav"));
         }
     }

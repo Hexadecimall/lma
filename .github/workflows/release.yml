@@ -162,7 +162,7 @@ jobs:
           sudo apt-get update
           PKGS="build-essential cmake ninja-build pkg-config clang libclang-dev libgomp1"
           if [ "${{ matrix.backend }}" = "vulkan" ]; then
-            PKGS="$PKGS libvulkan-dev glslc"
+            PKGS="$PKGS libvulkan-dev glslc spirv-headers"
           fi
           sudo apt-get install --no-install-recommends -y $PKGS
           cmake --version
