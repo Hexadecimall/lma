@@ -1167,6 +1167,12 @@ fn main() {
     if cfg!(feature = "cuda") {
         config.define("GGML_CUDA", "ON");
         config.define("GGML_CUDA_NCCL", "OFF");
+        println!("cargo:rerun-if-env-changed=CMAKE_CUDA_ARCHITECTURES");
+        if let Ok(architectures) = env::var("CMAKE_CUDA_ARCHITECTURES") {
+            if !architectures.is_empty() {
+                config.define("CMAKE_CUDA_ARCHITECTURES", architectures);
+            }
+        }
         if env::var_os("GGML_CUDA_FA_ALL_QUANTS").is_none() {
             config.define("GGML_CUDA_FA_ALL_QUANTS", "ON");
         }

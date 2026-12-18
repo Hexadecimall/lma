@@ -45,7 +45,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: gpu-portability-${{ github.workflow }}-${{ github.ref }}
+  group: gpu-portability-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 env:
@@ -57,6 +57,7 @@ env:
 
 jobs:
   vulkan:
+    if: github.event_name != 'workflow_dispatch' || (!inputs.run_cuda_builds && inputs.hardware_backend == 'none')
     name: Vulkan compile (${{ matrix.os }}) and explicit Linux software-driver checks
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
@@ -213,8 +214,22 @@ jobs:
       # compiler, Ninja, SDK and working driver on the explicitly selected runner.
       # Runtime CUDA checks explicitly select native architectures, not ggml's
       # broad defaults (which may include architectures newer than this toolkit).
+      - uses: dtolnay/rust-toolchain@stable
       - name: Require every normal production expert-cache case on the selected device
         run: python -B tests/gpu_backend_check.py --backend "${{ inputs.hardware_backend }}" --build-dir "target/hardware-${{ inputs.hardware_backend }}" --runtime --jobs 2
+      - name: Generate local text fixture (no download)
+        run: python -B tests/tiny_llama_fixture.py target/hardware-text.gguf
+      - name: Test prefix reuse, cancellation, and speculative decoding on the selected backend
+        env:
+          LMA_TEST_TEXT_GGUF: ${{ github.workspace }}/target/hardware-text.gguf
+          LMA_TEST_TEXT_GPU_LAYERS: "999"
+          LMA_GPU_FEATURES: ${{ inputs.hardware_backend == 'CUDA' && 'vision,cuda' || 'vision,vulkan' }}
+          CMAKE_CUDA_ARCHITECTURES: native
+        shell: bash
+        run: |
+          for test in real_native_completed_output_reuses_only_matching_evaluated_tokens real_native_cancelled_prefill_and_output_preserve_verified_checkpoint real_native_speculative_tokens_match_reference_and_recover; do
+            cargo test --locked --no-default-features --features "$LMA_GPU_FEATURES" --lib --jobs 2 "$test" -- --ignored --test-threads=1
+          done
       - uses: actions/upload-artifact@v4
         if: always()
         with:

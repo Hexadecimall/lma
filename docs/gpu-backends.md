@@ -1,6 +1,6 @@
 # CUDA and Vulkan on Linux and Windows
 
-Install the native compiler, CMake, libclang, and a matching driver/toolkit first. See [installer prerequisites](../install/INSTALL.md#prerequisites-install-explicitly). Pick CUDA for compatible NVIDIA hardware, or Vulkan with a compatible Vulkan driver and SDK (`glslc`, headers, and loader development library).
+Install the native compiler, CMake, libclang, and a matching driver/toolkit first. See [installer prerequisites](../install/INSTALL.md#prerequisites-install-explicitly). Use **CUDA on Windows with NVIDIA** and **Vulkan on Windows or Linux with AMD**. AMD does not use CUDA. Vulkan needs a compatible driver and development tools (`glslc`, Vulkan headers/loader, and SPIR-V Headers).
 
 ```sh
 # Linux: choose one
@@ -9,12 +9,12 @@ sh install/install.sh --cuda
 ```
 
 ```powershell
-# Windows Developer PowerShell: choose one
-powershell -File install/install.ps1 --vulkan
-powershell -File install/install.ps1 --cuda
+# Windows Developer PowerShell: choose the backend for your GPU
+powershell -File install/install.ps1 --cuda    # NVIDIA
+powershell -File install/install.ps1 --vulkan  # AMD
 ```
 
-Both commands build only the CLI by default and record the backend for future source updates. They do not download a toolkit or silently switch to CPU. For a direct text/vision-only build, use `cargo build --locked --release --no-default-features --features vision,vulkan` (or replace `vision,vulkan` with `vision,cuda`). The release workflow currently packages CPU and Vulkan variants for Linux/Windows, not CUDA; source CUDA builds need matching runtime libraries at execution time.
+Both commands build only the CLI by default and record the backend for future source updates. They do not download a toolkit or silently switch to CPU. For a direct text/vision-only build, use `cargo build --locked --release --no-default-features --features vision,vulkan` (or replace `vision,vulkan` with `vision,cuda`). The release workflow currently packages CPU and Vulkan variants for Linux/Windows, not CUDA; source CUDA builds need matching runtime libraries at execution time. On Windows, leave the installed CUDA Toolkit's `bin` directory on `PATH` so the executable can find its CUDA runtime and cuBLAS DLLs. To target a known GPU architecture, set `CMAKE_CUDA_ARCHITECTURES` before building (for example, `86` for an SM86 GPU); otherwise keep the vendored backend's default selection.
 
 Run `lma s` to start an idle server and load models on request, or use `lma s NAME -g all` to preload an installed model and request GPU offload. Verify device, layer placement, and buffers in the native load logs. GPU requests do not silently retry on CPU; `-g cpu` is an explicit CPU selection, and `-mk mmap` opts into a warned CPU retry.
 
@@ -24,7 +24,7 @@ Prefix/KV reuse, cancellation checkpoints, and the verified speculative decoding
 
 ## Validation
 
-The [portability workflow](../.github/workflows/gpu-backends.yml) checks Linux/Windows Vulkan compilation, Linux software Vulkan correctness with explicitly selected Mesa lavapipe, and opt-in hosted CUDA compilation. A manually selected self-hosted runner can execute the model-free MoE graph matrix on a real device. Software Vulkan is not a physical-GPU test, and neither compilation nor graph conformance measures inference speed.
+The [portability workflow](../.github/workflows/gpu-backends.yml) checks Linux/Windows Vulkan compilation, Linux software Vulkan correctness with explicitly selected Mesa lavapipe, and opt-in hosted CUDA compilation. A manually selected self-hosted runner can execute the model-free MoE graph matrix and tiny-model prefix reuse, cancellation, and speculative decoding tests on a real device. Use a Windows CUDA runner for NVIDIA and a Vulkan runner provisioned with an AMD GPU to validate the AMD path. Software Vulkan is not a physical-GPU test, and neither compilation nor graph conformance measures inference speed.
 
 To run on a provisioned machine with Python 3.9+, Ninja, CMake/CTest 3.21+ (and a CMake version supporting the chosen CUDA architecture), and the native toolkit/driver:
 
