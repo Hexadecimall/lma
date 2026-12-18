@@ -576,6 +576,8 @@ Browser dictation uses the server's speech model: start `lma s -st nemotron` (or
 
 ## Local image generation
 
+Text-to-image loads VAE decoder and post-quantization weights only; the unused image encoder is not uploaded. Standard SD1.5 VAE files still work.
+
 Set `LMA_IMAGE_TIMINGS=1` to print setup, CLIP/latent initialization, UNet load, denoising, VAE load/decode, RGB readback, PNG write, and total wall time to stderr. In PowerShell, use `$env:LMA_IMAGE_TIMINGS = '1'` before `lma i` and `Remove-Item Env:LMA_IMAGE_TIMINGS` afterward. Timed runs synchronize the device between phases; leave this off for normal generation. Compare runs with identical dimensions, steps, prompts, seed, and device. To measure CPU pixel conversion alone without weights, run `cargo test --locked --no-default-features --features image-gen --lib benchmark_rgb_readback -- --ignored --nocapture`.
 
 `lma i MODEL_DIR "PROMPT" [OPTIONS]` (NSS `lma nss image`, with NSS-only aliases `imagen`, `image-gen`, and `img`) generates a PNG in-process with the optional, **default-enabled `image-gen` Candle backend**. It accepts only a **local standard Stable Diffusion 1.5 Diffusers directory with safetensors weights**, not a chat model. This is **CLI only**: no image-generation HTTP route or browser UI, and no automatic downloads (including via `lma f`).

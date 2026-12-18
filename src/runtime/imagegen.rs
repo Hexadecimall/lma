@@ -29,8 +29,12 @@ mod enabled {
     use std::path::{Path, PathBuf};
     use std::time::Instant;
 
-    use candle_core::{DType, Device, Module, Storage, Tensor};
-    use candle_transformers::models::stable_diffusion::{self, StableDiffusionConfig};
+    use candle_core::{DType, Device, Module, Shape, Storage, Tensor};
+    use candle_nn::{Init, VarBuilder, var_builder::SimpleBackend};
+    use candle_transformers::models::stable_diffusion::{
+        self, StableDiffusionConfig,
+        vae::{AutoEncoderKL, AutoEncoderKLConfig},
+    };
     use image::{ImageFormat, RgbImage};
     use rand::SeedableRng;
     use rand_chacha::ChaCha20Rng;
@@ -562,6 +566,68 @@ mod enabled {
         scale > 1.0 && prompt != negative
     }
 
+    struct DecodeWeights<'a> {
+        weights: VarBuilder<'a>,
+        unused: Tensor,
+    }
+
+    impl SimpleBackend for DecodeWeights<'_> {
+        fn get(
+            &self,
+            shape: Shape,
+            name: &str,
+            hints: Init,
+            dtype: DType,
+            _: &Device,
+        ) -> candle_core::Result<Tensor> {
+            if name.starts_with("encoder.") {
+                // Candle constructs both halves. The unused encoder only holds
+                // shape views of a single CPU scalar; never load its weights.
+                return self.unused.broadcast_as(shape);
+            }
+            self.weights.get_with_hints_dtype(shape, name, hints, dtype)
+        }
+
+        fn get_unchecked(
+            &self,
+            name: &str,
+            dtype: DType,
+            _: &Device,
+        ) -> candle_core::Result<Tensor> {
+            self.weights.get_unchecked_dtype(name, dtype)
+        }
+
+        fn contains_tensor(&self, name: &str) -> bool {
+            self.weights.contains_tensor(name)
+        }
+    }
+
+    // Do not expose AutoEncoderKL::encode: the encoder has no real weights.
+    struct ImageDecoder(AutoEncoderKL);
+
+    impl ImageDecoder {
+        fn new(
+            weights: VarBuilder<'_>,
+            device: &Device,
+            mut config: AutoEncoderKLConfig,
+        ) -> candle_core::Result<Self> {
+            config.use_quant_conv = false; // encoder-only; post_quant_conv is still loaded
+            let weights = VarBuilder::from_backend(
+                Box::new(DecodeWeights {
+                    weights,
+                    unused: Tensor::new(0f32, &Device::Cpu)?,
+                }),
+                DType::F32,
+                device.clone(),
+            );
+            Ok(Self(AutoEncoderKL::new(weights, 3, 3, config)?))
+        }
+
+        fn decode(&self, latent: &Tensor) -> candle_core::Result<Tensor> {
+            self.0.decode(latent)
+        }
+    }
+
     fn generate(
         c: &ImageConfig,
         root: &Path,
@@ -611,9 +677,9 @@ mod enabled {
         // Explicit CPU RNG works even where Device::set_seed is unsupported.
         // Seeds reproduce initial noise; GPU results need not be bit-identical.
         let noise = initial_noise(c.seed, 4 * height * width);
-        let mut latents = (Tensor::from_vec(noise, (1, 4, height, width), device)?
-            * scheduler.init_noise_sigma())?
-        .to_dtype(dtype)?;
+        // The SD1.5 DDIM scheduler starts at sigma=1 (covered by the scheduler regression).
+        let mut latents =
+            Tensor::from_vec(noise, (1, 4, height, width), device)?.to_dtype(dtype)?;
         finish("CLIP and latent initialization")?;
         eprintln!("image-gen: loading UNet");
         let unet = sd.build_unet(
@@ -656,10 +722,26 @@ mod enabled {
         drop(unet);
         drop(embeddings);
         eprintln!("image-gen: decoding RGB image with VAE");
-        let vae = sd.build_vae(
-            root.join("vae/diffusion_pytorch_model.safetensors"),
+        // Keep the same SD1.5 decoder configuration as Candle's v1_5 preset.
+        // SAFETY: the caller must keep local weights immutable during inference.
+        let weights = unsafe {
+            VarBuilder::from_mmaped_safetensors(
+                &[root.join("vae/diffusion_pytorch_model.safetensors")],
+                DType::F32,
+                device,
+            )?
+        };
+        let vae = ImageDecoder::new(
+            weights,
             device,
-            DType::F32,
+            AutoEncoderKLConfig {
+                block_out_channels: vec![128, 256, 512, 512],
+                layers_per_block: 2,
+                latent_channels: 4,
+                norm_num_groups: 32,
+                use_quant_conv: false,
+                use_post_quant_conv: true,
+            },
         )?;
         finish("UNet release and VAE load")?;
         let decoded = vae.decode(&(latents.to_dtype(DType::F32)? / 0.18215)?)?;
@@ -1291,6 +1373,70 @@ mod enabled {
             assert_eq!(a, initial_noise(42, 100));
             assert_ne!(a, initial_noise(43, 100));
             assert!(a.iter().all(|v| v.is_finite()));
+        }
+
+        #[test]
+        fn decoder_matches_full_vae_without_encoder_weights() -> candle_core::Result<()> {
+            check_decoder(&Device::Cpu)
+        }
+
+        #[cfg(feature = "metal")]
+        #[test]
+        #[ignore = "requires a working Metal device; uses synthetic VAE weights"]
+        fn metal_decoder_matches_full_vae() -> candle_core::Result<()> {
+            check_decoder(&Device::new_metal(0)?)
+        }
+
+        #[cfg(feature = "cuda")]
+        #[test]
+        #[ignore = "requires a working CUDA device; uses synthetic VAE weights"]
+        fn cuda_decoder_matches_full_vae() -> candle_core::Result<()> {
+            check_decoder(&Device::new_cuda(0)?)
+        }
+
+        fn check_decoder(device: &Device) -> candle_core::Result<()> {
+            let config = AutoEncoderKLConfig {
+                block_out_channels: vec![32],
+                ..AutoEncoderKLConfig::default()
+            };
+            let map = candle_nn::VarMap::new();
+            let full = AutoEncoderKL::new(
+                VarBuilder::from_varmap(&map, DType::F32, device),
+                3,
+                3,
+                config.clone(),
+            )?;
+            let mut tensors: std::collections::HashMap<_, _> = map
+                .data()
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(name, _)| {
+                    name.starts_with("decoder.") || name.starts_with("post_quant_conv.")
+                })
+                .map(|(name, var)| (name.clone(), var.as_tensor().clone()))
+                .collect();
+            let latent = Tensor::from_vec(initial_noise(17, 36), (1, 4, 3, 3), device)?;
+            let expected = full.decode(&latent)?.flatten_all()?.to_vec1::<f32>()?;
+            let decoder = ImageDecoder::new(
+                VarBuilder::from_tensors(tensors.clone(), DType::F32, device),
+                device,
+                config.clone(),
+            )?;
+            assert_eq!(
+                decoder.decode(&latent)?.flatten_all()?.to_vec1::<f32>()?,
+                expected
+            );
+            assert!(tensors.remove("decoder.conv_out.weight").is_some());
+            assert!(
+                ImageDecoder::new(
+                    VarBuilder::from_tensors(tensors, DType::F32, device),
+                    device,
+                    config
+                )
+                .is_err()
+            );
+            Ok(())
         }
 
         #[test]

@@ -29,6 +29,7 @@ speech = [
 ]
 image-gen = [
     "dep:candle-core",
+    "dep:candle-nn",
     "dep:candle-transformers",
     "dep:tokenizers",
     "dep:image",
