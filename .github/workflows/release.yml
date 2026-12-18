@@ -342,8 +342,9 @@ jobs:
             }
             const { data: release } = await github.rest.repos.createRelease({
               ...repo,
+              // The tag already exists and was verified above. Do not ask the
+              // Actions integration to target a separate commit when publishing.
               tag_name: tag,
-              target_commitish: process.env.RELEASE_SHA,
               name: 'lma ' + tag,
               draft: true,
               prerelease: false,
