@@ -47,19 +47,21 @@ jobs:
           & powershell.exe -NoProfile -File install/install.ps1 --jobs not-a-number
           if ($LASTEXITCODE -ne 2) { throw "Expected argparse exit 2, got $LASTEXITCODE" }
           exit 0
-      - name: Smoke-test buffered installer pipeline
+      - name: Smoke-test unbuffered installer pipeline
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $wrapper = Get-Content -LiteralPath install/install.ps1
           $fixture = Join-Path $env:RUNNER_TEMP 'lma pipeline fixture'
           New-Item -ItemType Directory -Path (Join-Path $fixture 'install') -Force | Out-Null
+          if (@($wrapper).Count -ne 1) { throw 'The bootstrap must fit on one line for iex' }
+          Copy-Item -LiteralPath install/source_install.ps1 -Destination (Join-Path $fixture 'install/source_install.ps1')
           Set-Content -LiteralPath (Join-Path $fixture 'install/source_install.py') -Value "print('pipeline-installer-ok')" -Encoding ASCII
           Push-Location $fixture
           try {
-            $output = $wrapper | Out-String | Invoke-Expression
+            $output = $wrapper | Invoke-Expression
             if ($LASTEXITCODE -ne 0 -or $output -notcontains 'pipeline-installer-ok') {
-              throw "Buffered pipeline did not execute the local fixture: $output"
+              throw "Installer pipeline did not execute the local fixture: $output"
             }
           } finally {
             Pop-Location
