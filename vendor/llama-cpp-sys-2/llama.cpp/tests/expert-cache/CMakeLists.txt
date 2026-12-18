@@ -1,6 +1,11 @@
 cmake_minimum_required(VERSION 3.14)
 project(llama-expert-cache-test C CXX)
 
+option(LLAMA_EXPERT_CACHE_GPU_GRAPH_TESTS "Build model-free native GPU graph conformance tests (requires static llama)" ON)
+set(LLAMA_EXPERT_CACHE_GPU_BACKEND "AUTO" CACHE STRING "GPU graph test backend: AUTO, CUDA, Vulkan, or Metal")
+set_property(CACHE LLAMA_EXPERT_CACHE_GPU_BACKEND PROPERTY STRINGS AUTO CUDA Vulkan Metal)
+set(LLAMA_EXPERT_CACHE_GPU_DEVICE "0" CACHE STRING "GPU graph test device index within the selected backend registry")
+
 # Standalone, model-free test of the exact cache used by llama. Also usable as
 # a subdirectory of a complete llama.cpp build.
 if (NOT TARGET ggml)
@@ -39,20 +44,57 @@ if (TARGET llama)
         target_include_directories(test-expert-cache-graph PRIVATE ../../src)
         target_link_libraries(test-expert-cache-graph PRIVATE llama)
         add_test(NAME expert-cache-graph COMMAND test-expert-cache-graph)
-        if (APPLE AND TARGET ggml-metal)
+        set(gpu_test_backend "")
+        if (LLAMA_EXPERT_CACHE_GPU_GRAPH_TESTS)
+            string(TOUPPER "${LLAMA_EXPERT_CACHE_GPU_BACKEND}" requested_backend)
+            if (NOT requested_backend MATCHES "^(AUTO|CUDA|VULKAN|METAL)$")
+                message(FATAL_ERROR "LLAMA_EXPERT_CACHE_GPU_BACKEND must be AUTO, CUDA, Vulkan, or Metal")
+            endif()
+            if (NOT LLAMA_EXPERT_CACHE_GPU_DEVICE MATCHES "^[0-9]+$" OR LLAMA_EXPERT_CACHE_GPU_DEVICE GREATER 1024)
+                message(FATAL_ERROR "LLAMA_EXPERT_CACHE_GPU_DEVICE must be a registry device index in 0..1024")
+            endif()
+            # Select only a backend built into this configuration, not whichever
+            # device happens to be returned by generic best-backend discovery.
+            foreach(backend IN ITEMS CUDA Vulkan Metal)
+                string(TOUPPER "${backend}" backend_upper)
+                string(TOLOWER "${backend}" backend_lower)
+                if (TARGET ggml-${backend_lower} AND
+                    (requested_backend STREQUAL "AUTO" OR requested_backend STREQUAL backend_upper))
+                    set(gpu_test_backend "${backend}")
+                    break()
+                endif()
+            endforeach()
+            if (NOT gpu_test_backend AND NOT requested_backend STREQUAL "AUTO")
+                message(FATAL_ERROR "GPU graph tests requested ${LLAMA_EXPERT_CACHE_GPU_BACKEND}, but its ggml backend target is not built; enable GGML_${requested_backend}")
+            endif()
+            if (NOT gpu_test_backend)
+                message(STATUS "Expert-cache GPU graph tests not built: no CUDA, Vulkan, or Metal target")
+            endif()
+        endif()
+        if (gpu_test_backend)
+            message(STATUS "Expert-cache GPU graph tests: ${gpu_test_backend}, registry device ${LLAMA_EXPERT_CACHE_GPU_DEVICE}")
             add_executable(test-expert-cache-gpu-graph test-expert-cache-gpu-graph.cpp)
             target_compile_features(test-expert-cache-gpu-graph PRIVATE cxx_std_17)
             target_include_directories(test-expert-cache-gpu-graph PRIVATE ../../src)
             target_link_libraries(test-expert-cache-gpu-graph PRIVATE llama)
-            # Isolate each allocation/fusion case in a fresh Metal process.
+            target_compile_definitions(test-expert-cache-gpu-graph PRIVATE
+                EXPERT_CACHE_GPU_BACKEND="${gpu_test_backend}")
+            # Isolate each allocation/fusion case in a fresh native GPU process.
+            # Only Metal exposes the fusion toggle/counters used by this test.
             foreach(fusion IN ITEMS on off)
+                set(fusion_mode "${fusion}")
+                if (NOT gpu_test_backend STREQUAL "Metal" AND fusion STREQUAL "on")
+                    set(fusion_mode default)
+                endif()
+                set(gpu_args --backend "${gpu_test_backend}" --device "${LLAMA_EXPERT_CACHE_GPU_DEVICE}")
                 foreach(case IN ITEMS decode prefill-last prefill-all prefill-empty prefill-boundary prefill-fallback)
                     set(test_name "expert-cache-gpu-graph-${case}-${fusion}")
                     if (fusion STREQUAL "on" AND case STREQUAL "decode")
                         set(test_name expert-cache-gpu-graph)
                     endif()
-                    add_test(NAME ${test_name} COMMAND test-expert-cache-gpu-graph --fusion ${fusion} --case ${case})
-                    set_tests_properties(${test_name} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120 RUN_SERIAL TRUE)
+                    add_test(NAME ${test_name} COMMAND test-expert-cache-gpu-graph --fusion ${fusion_mode} --case ${case} ${gpu_args})
+                    set_tests_properties(${test_name} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120 RUN_SERIAL TRUE
+                        LABELS "expert-cache-gpu;${gpu_test_backend}")
                 endforeach()
                 foreach(capacity IN ITEMS tile2 full fused-tile2)
                     set(extra_args --slots 8)
@@ -63,8 +105,9 @@ if (TARGET llama)
                     endif()
                     set(test_name "expert-cache-gpu-graph-${capacity}-${fusion}")
                     add_test(NAME ${test_name} COMMAND test-expert-cache-gpu-graph
-                             --fusion ${fusion} --case prefill-all ${extra_args})
-                    set_tests_properties(${test_name} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120 RUN_SERIAL TRUE)
+                        --fusion ${fusion_mode} --case prefill-all ${gpu_args} ${extra_args})
+                    set_tests_properties(${test_name} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120 RUN_SERIAL TRUE
+                        LABELS "expert-cache-gpu;${gpu_test_backend}")
                 endforeach()
                 # Stronger weights, learned normalization, and unpinned intermediate
                 # layers exercise allocator reuse across multi-token admissions.
@@ -79,17 +122,21 @@ if (TARGET llama)
                     endif()
                     set(test_name "expert-cache-gpu-graph-stress-${capacity}-${fusion}")
                     add_test(NAME ${test_name} COMMAND test-expert-cache-gpu-graph
-                             --fusion ${fusion} --case prefill-all --tokens 8
-                             --experts 32 --top-k 8 --stress on ${extra_args})
-                    set_tests_properties(${test_name} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120 RUN_SERIAL TRUE)
+                        --fusion ${fusion_mode} --case prefill-all ${gpu_args} --tokens 8
+                        --experts 32 --top-k 8 --stress on ${extra_args})
+                    set_tests_properties(${test_name} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120 RUN_SERIAL TRUE
+                        LABELS "expert-cache-gpu;${gpu_test_backend}")
                 endforeach()
                 foreach(case IN ITEMS prefill-fallback prefill-empty)
                     set(test_name "expert-cache-gpu-graph-fused-${case}-${fusion}")
                     add_test(NAME ${test_name} COMMAND test-expert-cache-gpu-graph
-                             --fusion ${fusion} --case ${case} --projections fused)
-                    set_tests_properties(${test_name} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120 RUN_SERIAL TRUE)
+                        --fusion ${fusion_mode} --case ${case} ${gpu_args} --projections fused)
+                    set_tests_properties(${test_name} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120 RUN_SERIAL TRUE
+                        LABELS "expert-cache-gpu;${gpu_test_backend}")
                 endforeach()
             endforeach()
         endif()
+    elseif (LLAMA_EXPERT_CACHE_GPU_GRAPH_TESTS)
+        message(STATUS "Expert-cache GPU graph tests require BUILD_SHARED_LIBS=OFF (internal graph symbols)")
     endif()
 endif()

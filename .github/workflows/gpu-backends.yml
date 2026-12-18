@@ -1,0 +1,223 @@
+name: CUDA and Vulkan portability
+
+on:
+  pull_request:
+    paths:
+      [
+        "Cargo*",
+        "build.rs",
+        "src/**",
+        "vendor/**",
+        "tests/**",
+        "install/**",
+        ".github/workflows/gpu-backends.yml",
+      ]
+  push:
+    branches: [master]
+    paths:
+      [
+        "Cargo*",
+        "build.rs",
+        "src/**",
+        "vendor/**",
+        "tests/**",
+        "install/**",
+        ".github/workflows/gpu-backends.yml",
+      ]
+  workflow_dispatch:
+    inputs:
+      run_cuda_builds:
+        description: Also compile CUDA on hosted Linux and Windows runners (toolkit download; no GPU inference)
+        type: boolean
+        default: false
+      hardware_backend:
+        description: Optional real-device conformance on an explicitly provisioned self-hosted lma-gpu runner
+        type: choice
+        options: [none, CUDA, Vulkan]
+        default: none
+      hardware_os:
+        description: Self-hosted runner OS label (must already provide native tools, SDK and driver)
+        type: choice
+        options: [linux, windows]
+        default: linux
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gpu-portability-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_BUILD_JOBS: "2"
+  CMAKE_BUILD_PARALLEL_LEVEL: "2"
+  CARGO_INCREMENTAL: "0"
+  LLAMA_BUILD_SHARED_LIBS: "0"
+  GGML_NATIVE: "OFF"
+
+jobs:
+  vulkan:
+    name: Vulkan compile (${{ matrix.os }}) and explicit Linux software-driver checks
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Linux Vulkan SDK tools and explicit software ICD
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y build-essential cmake ninja-build clang libclang-dev libvulkan-dev glslc mesa-vulkan-drivers vulkan-tools
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          icds = sorted(Path('/usr/share/vulkan/icd.d').glob('lvp_icd*.json'))
+          if len(icds) != 1:
+              raise SystemExit('Expected one explicit Mesa lavapipe ICD; no driver fallback is allowed')
+          runtime = Path(os.environ['RUNNER_TEMP']) / 'lma-vulkan-runtime'
+          runtime.mkdir(mode=0o700, exist_ok=True)
+          with open(os.environ['GITHUB_ENV'], 'a') as env:
+              env.write(f'VK_ICD_FILENAMES={icds[0]}\nVK_DRIVER_FILES={icds[0]}\n')
+              env.write(f'XDG_RUNTIME_DIR={runtime}\nGGML_VK_VISIBLE_DEVICES=0\n')
+          print('Explicit software Vulkan correctness only:', icds[0])
+          PY
+          glslc --version
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+        with:
+          arch: x64
+      - name: Windows Vulkan SDK and libclang (compile-only runner)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $installer = "$env:RUNNER_TEMP\vulkan-sdk.exe"
+          curl.exe -fsSL -o $installer https://sdk.lunarg.com/sdk/download/latest/windows/vulkan-sdk.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Vulkan SDK download failed' }
+          $process = Start-Process -FilePath $installer -ArgumentList '--root C:\VulkanSDK --accept-licenses --default-answer --confirm-command install' -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw 'Vulkan SDK installation failed' }
+          if (-not (Test-Path 'C:\VulkanSDK\Bin\glslc.exe')) { throw 'Vulkan shader compiler missing' }
+          if (-not (Test-Path 'C:\Program Files\LLVM\bin\libclang.dll')) { throw 'Runner libclang missing' }
+          "VULKAN_SDK=C:\VulkanSDK" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          'C:\VulkanSDK\Bin' | Out-File $env:GITHUB_PATH -Append -Encoding utf8
+          'LIBCLANG_PATH=C:\Program Files\LLVM\bin' | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          & 'C:\VulkanSDK\Bin\glslc.exe' --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: gpu-vulkan-${{ matrix.os }}
+      - name: Compile shared text/vision runtime and regression targets with Vulkan
+        run: cargo test --locked --no-default-features --features vision,vulkan --lib --tests --no-run --jobs 2
+      - name: Execute Rust model-free regressions through the Vulkan build (Linux)
+        if: runner.os == 'Linux'
+        run: cargo test --locked --no-default-features --features vision,vulkan --lib --test cli --test desktop_state --jobs 2 -- --test-threads=2
+      - name: Compile portable production MoE graph conformance (Windows; no hardware claim)
+        if: runner.os == 'Windows'
+        run: python -B tests/gpu_backend_check.py --backend Vulkan --build-dir target/native-vulkan --jobs 2
+      - name: Execute production MoE graph through the explicit software Vulkan ICD
+        if: runner.os == 'Linux'
+        run: |
+          vulkaninfo --summary
+          python3 -B tests/gpu_backend_check.py --backend Vulkan --build-dir target/native-vulkan --runtime --jobs 2
+      - name: Native cancellation and verified speculation correctness with tiny untrained weights (software Vulkan)
+        if: runner.os == 'Linux'
+        env:
+          LMA_TEST_TEXT_GGUF: ${{ github.workspace }}/target/vulkan-fixture.gguf
+          LMA_TEST_TEXT_GPU_LAYERS: "999"
+        run: |
+          python3 -B tests/tiny_llama_fixture.py target/vulkan-fixture.gguf
+          cargo test --locked --no-default-features --features vision,vulkan --lib --jobs 2 real_native_cancelled_prefill_and_output_preserve_verified_checkpoint -- --ignored --test-threads=1
+          cargo test --locked --no-default-features --features vision,vulkan --lib --jobs 2 real_native_speculative_tokens_match_reference_and_recover -- --ignored --test-threads=1
+      - uses: actions/upload-artifact@v4
+        if: always() && runner.os == 'Linux'
+        with:
+          name: vulkan-software-conformance
+          path: target/native-vulkan/gpu-conformance.xml
+          if-no-files-found: warn
+
+  cuda-compile:
+    name: CUDA compile only (${{ matrix.os }}, toolkit 12.9, SM75)
+    if: github.event_name == 'workflow_dispatch' && inputs.run_cuda_builds
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    env:
+      # Hosted runners have no NVIDIA GPU. Do not probe 'native' or call inference.
+      CMAKE_CUDA_ARCHITECTURES: "75"
+      GGML_CUDA_FA_ALL_QUANTS: "OFF"
+      GGML_CUDA_GRAPHS: "ON"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Linux native tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y build-essential cmake ninja-build clang libclang-dev
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+        with:
+          arch: x64
+      - name: Windows libclang
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Test-Path 'C:\Program Files\LLVM\bin\libclang.dll')) { throw 'Runner libclang missing' }
+          'LIBCLANG_PATH=C:\Program Files\LLVM\bin' | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+      - uses: Jimver/cuda-toolkit@v0.2.24
+        with:
+          cuda: "12.9.0"
+          method: network
+          # Windows ships CUB/CCCL headers in thrust; Linux cudart-dev depends on cuda-cccl.
+          sub-packages: ${{ runner.os == 'Windows' && '["nvcc","cudart","thrust","cublas","cublas_dev","visual_studio_integration"]' || '["nvcc","cudart","cudart-dev"]' }}
+          non-cuda-sub-packages: ${{ runner.os == 'Linux' && '["libcublas","libcublas-dev"]' || '[]' }}
+          log-file-suffix: ${{ matrix.os }}.txt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: gpu-cuda-sm75-${{ matrix.os }}
+      - name: Verify CUDA compiler
+        run: nvcc --version
+      - name: Compile shared runtime/test targets (no device execution)
+        run: cargo test --locked --no-default-features --features vision,cuda --lib --tests --no-run --jobs 2
+      - name: Compile production MoE graph conformance (no device execution)
+        run: python -B tests/gpu_backend_check.py --backend CUDA --cuda-arch 75 --build-dir target/native-cuda --jobs 2
+
+  hardware:
+    name: Explicit real-device ${{ inputs.hardware_backend }} conformance (${{ inputs.hardware_os }})
+    if: github.event_name == 'workflow_dispatch' && inputs.hardware_backend != 'none'
+    runs-on:
+      [
+        self-hosted,
+        "${{ inputs.hardware_os }}",
+        x64,
+        lma-gpu,
+        "${{ inputs.hardware_backend }}",
+      ]
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # This job is never scheduled from a pull request. The owner provisions the
+      # compiler, Ninja, SDK and working driver on the explicitly selected runner.
+      # Runtime CUDA checks explicitly select native architectures, not ggml's
+      # broad defaults (which may include architectures newer than this toolkit).
+      - name: Require every normal production expert-cache case on the selected device
+        run: python -B tests/gpu_backend_check.py --backend "${{ inputs.hardware_backend }}" --build-dir "target/hardware-${{ inputs.hardware_backend }}" --runtime --jobs 2
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hardware-${{ inputs.hardware_backend }}-${{ inputs.hardware_os }}
+          path: target/hardware-${{ inputs.hardware_backend }}/gpu-conformance.xml
+          if-no-files-found: error

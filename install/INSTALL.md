@@ -20,8 +20,9 @@ optional; this installer does not implement menu-bar or other new GUI features.
 sh install/install.sh --dry-run
 sh install/install.sh
 
-# Linux / Windows GPU option (requires NVIDIA CUDA toolkit)
-sh install/install.sh --cuda --jobs 2
+# Linux / Windows GPU options (explicit; never fall back to a CPU build)
+sh install/install.sh --vulkan --jobs 2  # Vulkan SDK/development loader + glslc
+sh install/install.sh --cuda --jobs 2    # NVIDIA CUDA toolkit
 # Explicit CLI CPU: omit explicit GPU features (see macOS caveat below)
 sh install/install.sh --cpu
 
@@ -40,6 +41,7 @@ Windows, from PowerShell:
 ```powershell
 powershell -File install/install.ps1 --dry-run
 powershell -File install/install.ps1 --cpu --jobs 2
+powershell -File install/install.ps1 --vulkan --jobs 2
 powershell -File install/install.ps1 --cuda --jobs 2
 # CLI-only update; close the CLI first
 powershell -File install/install.ps1 --update
@@ -64,8 +66,15 @@ can still require considerable memory even at two jobs; use `--jobs 1` on constr
 systems. macOS defaults to Metal. CLI-only `--cpu` omits explicit GPU features,
 but llama dependencies may still enable implicit Metal on Apple Silicon; use
 runtime `lma s NAME -g cpu` to disable offload. With `--desktop`, macOS always
-enables Metal and rejects CPU/CUDA selection; use `--backend metal` if a saved
-CLI backend was CPU. Non-macOS Metal selection is invalid.
+enables Metal and rejects CPU/CUDA/Vulkan selection; use `--backend metal` if a
+saved CLI backend was CPU. CUDA and Vulkan are supported only on Linux/Windows,
+not macOS (including CLI-only runs); non-macOS Metal selection is invalid.
+`--cpu`, `--cuda`, `--vulkan` and `--backend cpu|metal|cuda|vulkan` are mutually
+exclusive. Linux/Windows default to CPU unless an explicit or saved update backend
+selects a GPU. Missing GPU prerequisites fail with instructions; they never change
+the selected backend or download a toolchain. Runtime GPU/driver availability is
+not verified by installation, and Vulkan accelerates llama.cpp inference, not the
+Candle image/speech paths.
 
 ## System-prefix package staging
 
@@ -85,7 +94,7 @@ valid only in package mode. These are installer flags, not root lma CLI flags.
 Unix package roots mirror `/`. Windows package roots represent the final prefix's
 parent: a final `D:\\Apps\\lma` also stages as `lma/...`; the manifest records the
 full intended prefix. There is no cross-compilation or platform simulation flag.
-FreeBSD is **experimental CPU CLI only**; desktop, Metal and CUDA are rejected.
+FreeBSD is **experimental CPU CLI only**; desktop, Metal, CUDA and Vulkan are rejected.
 User-local FreeBSD CLI installation uses `~/.local/bin/lma`.
 
 ```sh
@@ -122,7 +131,7 @@ image directory is manufactured. The macOS release was inspected with `otool -L`
 llama.cpp is statically linked and only system libraries/frameworks are required.
 No cosmetic `lib/llama.cpp` directory or arbitrary build-output libraries are
 copied. Future private dynamic libraries must be explicitly inventoried with
-loader paths and notices; CUDA/desktop host dependencies are not bundled here.
+loader paths and notices; CUDA/Vulkan/desktop host dependencies are not bundled here.
 
 Both license inputs and required assets must be nonempty regular non-symlink
 files. **The current root `LICENSE` is empty: actual package publication is blocked
@@ -157,7 +166,25 @@ completed package; the normal project `target/` build cache may still change.
   CMake and LLVM/libclang; **only with `--desktop`**, the WebView2 runtime.
   A Developer PowerShell can help
   native build tools find their environment.
-- **CUDA:** a compatible NVIDIA driver and CUDA toolkit, including `nvcc` on PATH.
+- **CUDA (Linux/Windows only):** a compatible NVIDIA driver and CUDA toolkit,
+  including `nvcc` on PATH. CUDA selection and feature forwarding are unchanged.
+- **Vulkan (Linux/Windows only):** `glslc`, Vulkan SDK/development headers and the
+  loader link library, plus a compatible GPU driver at runtime. Debian/Ubuntu
+  examples: `libvulkan-dev glslc` (and your vendor's Vulkan driver). Other
+  distributions use different names. On Windows, install the Vulkan SDK explicitly
+  and set `VULKAN_SDK` to its root, e.g. `C:\VulkanSDK\1.x.y.z`; the native x64 SDK
+  layout is `Bin\glslc.exe`, `Include\vulkan\...` and `Lib\vulkan-1.lib`.
+  `vulkan-1.dll` is a runtime loader, **not** the SDK import library, and need not
+  live inside the SDK. The Windows driver normally supplies the runtime loader.
+  The check searches `VULKAN_SDK/Bin/glslc.exe` (also `bin/glslc.exe`) before PATH;
+  Linux SDKs use `VULKAN_SDK/bin/glslc`. A compiler on PATH is also supported.
+  It runs `glslc --version`, then a temporary CMake project with
+  `find_package(Vulkan REQUIRED COMPONENTS glslc)`, matching llama.cpp's discovery
+  of the native SDK headers/loader rather than assuming library paths. CMake also
+  needs a working native C/C++ compiler and honors its usual SDK/search environment.
+  Failed discovery stops before application builds/publication, with manual setup
+  instructions; temporary probe files are removed. This is a development-toolchain
+  check, **not** a Vulkan device/driver test or a real shader/inference build.
 - **Updates only:** `ghx` on PATH. This implementation uses the output format of
   ghx 0.3.3 (`working tree clean` and `origin URL`). Unknown status/remote formats
   are rejected rather than guessed. `ghx pull origin` is documented by that CLI as
@@ -173,8 +200,8 @@ this is not a sandbox or a signed-release verification system.
 The default performs **one CLI build**. `--desktop` adds one desktop build.
 Selected builds use `cargo build --locked --release --jobs N --target-dir SOURCE/target`,
 with explicit binary and manifest paths. The root CLI uses
-`--no-default-features --features vision,image-gen,speech[,metal|cuda]`. Desktop uses
-`--no-default-features --features tauri/custom-protocol` (plus `cuda` when selected);
+`--no-default-features --features vision,image-gen,speech[,metal|cuda|vulkan]`. Desktop uses
+`--no-default-features --features tauri/custom-protocol` (plus `cuda` or `vulkan` when selected);
 its macOS dependency enables Metal automatically. `tauri/custom-protocol` ensures
 that a plain Cargo build embeds the frontend rather than using a development URL.
 With `--desktop`, the desktop package must embed `../src/runtime/ui` and provide
@@ -316,11 +343,39 @@ launched from Finder still cannot find tools installed in custom locations, laun
 it from a shell with the intended Rust/Python/CMake/ghx environment or run the
 external installer in that shell.
 
+## Standalone optimized build helper
+
+For a build without installation/registration, compile the repository's standalone
+helper (it is not a Cargo build script):
+
+```sh
+rustc --edition=2024 build.rs -o lma-build
+./lma-build --help
+./lma-build --vulkan --dry-run
+./lma-build --vulkan -j 2          # Linux/Windows with Vulkan prerequisites
+./lma-build --cuda --portable -j 2 # Linux/Windows with CUDA prerequisites
+```
+
+On Windows use `-o lma-build.exe` and invoke `.\lma-build.exe`. The same explicit
+backend/platform constraints apply: macOS Metal/CPU, Linux/Windows CPU/CUDA/Vulkan,
+experimental FreeBSD CPU only. The helper pins Cargo to the active Rust compiler's
+reported host target, preserves existing Rust flags, and by default adds
+`target-cpu=native` for Rust and llama.cpp's C/C++ host tuning. `--portable` omits
+that tuning for distribution or custom flags. Fat LTO can be memory-intensive;
+limit jobs before pursuing expert performance tuning. The helper delegates GPU
+SDK validation to the actual Cargo/native build; use the Python installer for
+Vulkan preflight. `--dry-run` prints the command without requiring GPU tools or
+building the app. Neither entry point silently changes the selected build backend.
+
 ## Tests
 
 ```sh
 python3 -B -m unittest discover -s install -p 'test_*.py' -v
 sh -n install/install.sh
+# Standalone helper tests: no Cargo dependencies or GPU toolkit needed.
+# Use an existing output directory (the project normally already has target/).
+rustc --edition=2024 --test build.rs -o target/lma-build-vulkan-tests
+target/lma-build-vulkan-tests
 # If installed:
 shellcheck install/install.sh
 # Headless desktop-state/updater tests; no native desktop/webview build:
@@ -328,7 +383,12 @@ cargo test --test desktop_state
 ```
 
 Python tests use temporary homes/checkouts and fake Cargo/ghx/native tools, including
-simulated Windows lock failures. They do not compile the app or access a remote.
+simulated Windows lock failures, Vulkan SDK/PATH compiler lookup, failed
+compiler/headers/loader discovery, backend persistence and desktop feature
+forwarding. They do not compile the app or access a remote. CMake/glslc are fake
+tools in these tests; passing tests do not demonstrate a real CUDA/Vulkan build.
+Standalone Rust tests cover backend parsing, Linux/Windows/macOS/FreeBSD target
+validation, feature arguments and build environment without invoking Cargo.
 The Rust module tests use temporary registration and fake shell installers, testing
 validation, symlink refusal, log bounds/invalid UTF-8, exclusion and failure/retry.
 Platform simulation is not a substitute for real Windows/Linux packaging smoke tests.

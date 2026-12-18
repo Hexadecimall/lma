@@ -18,16 +18,20 @@ SETUP (from the repository root)
 OPTIONS
   --cpu          No explicit GPU feature (Apple Silicon still includes Metal)
   --metal        Metal backend (macOS only; default on macOS)
-  --cuda         NVIDIA CUDA backend (requires the CUDA toolkit)
+  --cuda         NVIDIA CUDA backend (Linux/Windows; requires CUDA toolkit)
+  --vulkan       Vulkan backend (Linux/Windows; requires glslc, SDK/loader)
   --portable     Do not add host-CPU tuning; keep any supplied Rust flags
   -j, --jobs N   Maximum Cargo build jobs
   --dry-run      Print the build command without compiling lma
   -h, --help     Show this help
 
 Always includes vision, image generation, fetch, quantization, and browser chat.
-Outside macOS the default backend is CPU; CUDA is explicitly opt-in.
+Outside macOS the default backend is CPU; CUDA/Vulkan are explicitly opt-in.
+FreeBSD is experimental CPU only; macOS supports Metal/CPU, not CUDA/Vulkan.
+Install GPU toolchains yourself; Cargo validates their headers/libraries at build time.
+For Vulkan installer preflight checks, use install/source_install.py --vulkan.
 Apple Silicon includes llama.cpp Metal even with --cpu; run `lma s MODEL -g cpu`.
-Serving defaults to all GPU layers with compiled Metal/CUDA, otherwise CPU.
+Serving defaults to all GPU layers with compiled Metal/CUDA/Vulkan, otherwise CPU.
 Builds for the active Rust compiler's host, not a cross-compilation target.
 Release settings: opt-level 3, fat LTO, one codegen unit, stripped symbols.
 Host-tuned binaries may not run on older CPUs; use --portable for distribution.
@@ -42,9 +46,9 @@ struct Options {
     dry_run: bool,
 }
 
-fn parse(args: impl IntoIterator<Item = String>, macos: bool) -> Result<Option<Options>, String> {
+fn parse(args: impl IntoIterator<Item = String>, system: &str) -> Result<Option<Options>, String> {
     let mut options = Options {
-        backend: if macos { "metal" } else { "cpu" },
+        backend: if system == "macos" { "metal" } else { "cpu" },
         native: true,
         jobs: None,
         dry_run: false,
@@ -54,14 +58,17 @@ fn parse(args: impl IntoIterator<Item = String>, macos: bool) -> Result<Option<O
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => return Ok(None),
-            "--cpu" | "--metal" | "--cuda" => {
+            "--cpu" | "--metal" | "--cuda" | "--vulkan" => {
                 let selected = match arg.as_str() {
                     "--metal" => "metal",
                     "--cuda" => "cuda",
+                    "--vulkan" => "vulkan",
                     _ => "cpu",
                 };
                 if backend.replace(selected).is_some() {
-                    return Err("choose only one backend: --cpu, --metal, or --cuda".into());
+                    return Err(
+                        "choose only one backend: --cpu, --metal, --cuda, or --vulkan".into(),
+                    );
                 }
                 options.backend = selected;
             }
@@ -78,13 +85,38 @@ fn parse(args: impl IntoIterator<Item = String>, macos: bool) -> Result<Option<O
             _ => return Err(format!("unknown build option {arg:?}; use --help")),
         }
     }
-    if options.backend == "metal" && !macos {
-        return Err("Metal requires a macOS host; use --cpu or --cuda".into());
-    }
-    if options.backend == "cuda" && macos {
-        return Err("CUDA is not supported on macOS; use --metal or --cpu".into());
-    }
+    validate_backend(options.backend, system)?;
     Ok(Some(options))
+}
+
+fn validate_backend(backend: &str, system: &str) -> Result<(), String> {
+    if system == "freebsd" && backend != "cpu" {
+        return Err("FreeBSD is experimental CPU only; use --cpu (no Metal/CUDA/Vulkan)".into());
+    }
+    match backend {
+        "metal" if system != "macos" => {
+            Err("Metal requires macOS; Linux/Windows support --cpu, --cuda or --vulkan".into())
+        }
+        "cuda" | "vulkan" if !matches!(system, "linux" | "windows") => Err(format!(
+            "{backend} requires Linux/Windows; on macOS use --metal or --cpu; FreeBSD is CPU only"
+        )),
+        _ => Ok(()),
+    }
+}
+
+fn validate_target(backend: &str, host: &str) -> Result<(), String> {
+    let system = if host.contains("-apple-darwin") {
+        "macos"
+    } else if host.contains("-windows-") {
+        "windows"
+    } else if host.contains("-linux-") && !host.contains("android") {
+        "linux"
+    } else if host.contains("-freebsd") {
+        "freebsd"
+    } else {
+        "unsupported"
+    };
+    validate_backend(backend, system)
 }
 
 fn rustflags(
@@ -153,7 +185,7 @@ fn build_command(options: &Options, cargo: OsString, host: &str, flags: String) 
 }
 
 fn run() -> Result<ExitCode, String> {
-    let Some(options) = parse(env::args().skip(1), cfg!(target_os = "macos"))? else {
+    let Some(options) = parse(env::args().skip(1), env::consts::OS)? else {
         println!("{HELP}");
         return Ok(ExitCode::SUCCESS);
     };
@@ -179,6 +211,7 @@ fn run() -> Result<ExitCode, String> {
     let version =
         String::from_utf8(version.stdout).map_err(|e| format!("invalid rustc version: {e}"))?;
     let host = host_triple(&version)?;
+    validate_target(options.backend, host)?;
     let mut command = build_command(
         &options,
         env::var_os("CARGO").unwrap_or_else(|| "cargo".into()),
@@ -203,7 +236,7 @@ fn run() -> Result<ExitCode, String> {
     }
     println!("Build complete. Binary is under <Cargo target directory>/{host}/release/.");
     println!(
-        "Serving defaults to all GPU layers with compiled Metal/CUDA (including implicit Apple Silicon Metal), otherwise CPU. Use `lma s MODEL -g cpu` to disable all inference offload."
+        "Serving defaults to all GPU layers with compiled Metal/CUDA/Vulkan (including implicit Apple Silicon Metal), otherwise CPU. Use `lma s MODEL -g cpu` to disable all inference offload."
     );
     Ok(ExitCode::SUCCESS)
 }
@@ -223,7 +256,10 @@ mod tests {
     use super::*;
 
     fn options(args: &[&str], macos: bool) -> Result<Option<Options>, String> {
-        parse(args.iter().map(|s| s.to_string()), macos)
+        parse(
+            args.iter().map(|s| s.to_string()),
+            if macos { "macos" } else { "linux" },
+        )
     }
 
     #[test]
@@ -237,6 +273,9 @@ mod tests {
         for (args, macos) in [
             (vec!["--metal", "--cpu"], true),
             (vec!["--cuda"], true),
+            (vec!["--vulkan"], true),
+            (vec!["--vulkan", "--cuda"], false),
+            (vec!["--cpu", "--vulkan"], false),
             (vec!["--metal"], false),
             (vec!["--all-features"], false),
             (vec!["--jobs", "0"], false),
@@ -244,6 +283,46 @@ mod tests {
         ] {
             assert!(options(&args, macos).is_err());
         }
+    }
+
+    #[test]
+    fn backend_host_and_compiler_target_matrix() {
+        for (system, host, allowed) in [
+            (
+                "linux",
+                "x86_64-unknown-linux-gnu",
+                &["cpu", "cuda", "vulkan"][..],
+            ),
+            (
+                "windows",
+                "x86_64-pc-windows-msvc",
+                &["cpu", "cuda", "vulkan"][..],
+            ),
+            ("macos", "aarch64-apple-darwin", &["cpu", "metal"][..]),
+            ("macos", "x86_64-apple-darwin", &["cpu", "metal"][..]),
+            ("freebsd", "x86_64-unknown-freebsd", &["cpu"][..]),
+        ] {
+            for backend in ["cpu", "metal", "cuda", "vulkan"] {
+                let args = [format!("--{backend}")];
+                assert_eq!(
+                    parse(args, system).is_ok(),
+                    allowed.contains(&backend),
+                    "{system}/{backend}"
+                );
+                assert_eq!(
+                    validate_target(backend, host).is_ok(),
+                    allowed.contains(&backend),
+                    "{host}/{backend}"
+                );
+            }
+        }
+        assert!(validate_target("vulkan", "aarch64-linux-android").is_err());
+        assert!(validate_target("vulkan", "unknown-target").is_err());
+        let freebsd = parse(Vec::new(), "freebsd").unwrap().unwrap();
+        assert_eq!(freebsd.backend, "cpu");
+        assert!(HELP.contains("--vulkan"));
+        assert!(HELP.contains("glslc"));
+        assert!(HELP.contains("FreeBSD"));
     }
 
     #[test]
@@ -325,6 +404,30 @@ mod tests {
                 false,
                 "x86_64-unknown-linux-gnu",
                 "vision,image-gen,speech,cuda",
+            ),
+            (
+                vec!["--cuda"],
+                false,
+                "x86_64-pc-windows-msvc",
+                "vision,image-gen,speech,cuda",
+            ),
+            (
+                vec!["--vulkan", "--portable", "-j", "2"],
+                false,
+                "x86_64-unknown-linux-gnu",
+                "vision,image-gen,speech,vulkan",
+            ),
+            (
+                vec!["--vulkan"],
+                false,
+                "x86_64-pc-windows-msvc",
+                "vision,image-gen,speech,vulkan",
+            ),
+            (
+                vec!["--cpu"],
+                false,
+                "x86_64-unknown-freebsd",
+                "vision,image-gen,speech",
             ),
         ] {
             let options = options(&args, macos).unwrap().unwrap();

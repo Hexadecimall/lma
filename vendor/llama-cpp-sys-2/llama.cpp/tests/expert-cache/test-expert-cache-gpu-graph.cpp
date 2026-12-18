@@ -2,9 +2,9 @@
 // prefill/decode use full GPU experts as reference; larger/empty layers use
 // CPU.
 #include "ggml-alloc.h"
+#include "ggml-backend.h"
 #include "ggml-cpp.h"
 #include "ggml-cpu.h"
-#include "ggml-metal.h"
 #include "llama-expert-cache.h"
 #include "llama-graph.h"
 
@@ -29,13 +29,18 @@ int experts = 16, used = 4;
 using config = llama_expert_cache::layer_config;
 
 struct fusion_api {
-  void *handle;
-  void (*reset)(void *);
-  int (*get)(void *, const char **, uint64_t *, int);
-  void (*enable)(void *, bool);
+  void *handle = nullptr;
+  void (*reset)(void *) = nullptr;
+  int (*get)(void *, const char **, uint64_t *, int) = nullptr;
+  void (*enable)(void *, bool) = nullptr;
 
   explicit fusion_api(ggml_backend_dev_t device) {
     auto reg = ggml_backend_dev_backend_reg(device);
+    // These ad-hoc hooks and top-k pattern counters are Metal-specific. Other
+    // backends run their normal optimized graph, without a fusion-toggle claim.
+    if (std::strcmp(ggml_backend_reg_name(reg), "Metal") != 0) {
+      return;
+    }
     auto resolve = [&](const char *name) {
       auto fn = ggml_backend_reg_get_proc_address(reg, name);
       CHECK(fn);
@@ -172,7 +177,8 @@ struct fixture {
         for (size_t i = 0; i < values.size(); ++i) {
           values[i] = 1.0f + 0.1f * std::sin(float(i * 13 + il * 97) * 0.031f);
         }
-        ggml_backend_tensor_set(norms[il], values.data(), 0, ggml_nbytes(norms[il]));
+        ggml_backend_tensor_set(norms[il], values.data(), 0,
+                                ggml_nbytes(norms[il]));
       }
     }
     std::vector<int32_t> selected(n_outputs);
@@ -356,7 +362,11 @@ struct graph {
 
 void run(ggml_backend_t gpu, ggml_backend_t cpu, fusion_api &api, bool fusion,
          int tokens, int n_outputs, int slots, bool fused, bool stress) {
-  api.enable(api.handle, fusion);
+  const char *fusion_mode =
+      api.handle ? (fusion ? "on" : "off") : "backend-default";
+  if (api.handle) {
+    api.enable(api.handle, fusion);
+  }
   fixture f(gpu, cpu, tokens, n_outputs, fused, stress);
   // --slots controls the byte budget without increasing full fixture
   // allocations.
@@ -385,38 +395,44 @@ void run(ggml_backend_t gpu, ggml_backend_t cpu, fusion_api &api, bool fusion,
     }
     ggml_backend_tensor_set(f.input, input.data(), 0,
                             input.size() * sizeof(float));
-    api.reset(api.handle);
+    if (api.handle) {
+      api.reset(api.handle);
+    }
     const auto a = reference.compute();
-    if (stress) {
+    if (stress && api.handle) {
       api.print_counts("reference", trial);
     }
-    const auto reference_count = api.topk_count();
+    const auto reference_count = api.handle ? api.topk_count() : 0;
     reference_fusions += reference_count;
-    api.reset(api.handle);
+    if (api.handle) {
+      api.reset(api.handle);
+    }
     const auto b = cached.compute();
-    if (stress) {
+    if (stress && api.handle) {
       api.print_counts("cache", trial);
     }
-    const auto cached_count = api.topk_count();
+    const auto cached_count = api.handle ? api.topk_count() : 0;
     cached_fusions += cached_count;
     // Empty final-layer routing does not dispatch a kernel. Every other
     // layer must exercise at least the base softmax/top-k/gather fusion.
     const uint64_t expected = fusion ? depth - (n_outputs == 0 ? 1 : 0) : 0;
-    CHECK(reference_count == expected && cached_count == expected);
+    if (api.handle) {
+      CHECK(reference_count == expected && cached_count == expected);
+    }
     CHECK(!cache.failed());
     for (size_t il = 0; il < a.size(); ++il) {
       CHECK(a[il].size() == b[il].size());
       float max_abs = 0;
       for (size_t i = 0; i < a[il].size(); ++i) {
         CHECK(std::isfinite(a[il][i]) && std::isfinite(b[il][i]));
-        if (!fusion) {
+        if (api.handle && !fusion) {
           CHECK(a[il][i] == b[il][i]);
         }
         max_abs = std::max(max_abs, std::fabs(a[il][i] - b[il][i]));
       }
       std::printf("GPU production MoE fusion=%s tokens=%d outputs=%d trial=%d "
                   "layer=%zu max_abs=%.9g\n",
-                  fusion ? "on" : "off", tokens, n_outputs, trial,
+                  fusion_mode, tokens, n_outputs, trial,
                   stress ? size_t(depth - 1) : il, max_abs);
       CHECK(max_abs <= 1e-6f);
     }
@@ -429,13 +445,17 @@ void run(ggml_backend_t gpu, ggml_backend_t cpu, fusion_api &api, bool fusion,
   }
   std::printf("production GPU graph fusion=%s tokens=%d outputs=%d slots=%d "
               "projections=%s: reference_GPU_matmuls=%zu "
-              "cached_GPU_matmuls=%zu CPU_fallback_matmuls=%zu "
-              "reference_topk_fusions=%llu cached_topk_fusions=%llu\n",
-              fusion ? "on" : "off", tokens, n_outputs, slots,
+              "cached_GPU_matmuls=%zu CPU_fallback_matmuls=%zu ",
+              fusion_mode, tokens, n_outputs, slots,
               fused ? "fused" : "separate", reference.gpu_matmuls,
-              cached.gpu_matmuls, cached.cpu_matmuls,
-              (unsigned long long)reference_fusions,
-              (unsigned long long)cached_fusions);
+              cached.gpu_matmuls, cached.cpu_matmuls);
+  if (api.handle) {
+    std::printf("reference_topk_fusions=%llu cached_topk_fusions=%llu\n",
+                (unsigned long long)reference_fusions,
+                (unsigned long long)cached_fusions);
+  } else {
+    std::puts("fusion_control=unsupported fusion_counters=unsupported");
+  }
 }
 } // namespace
 
@@ -443,18 +463,23 @@ int main(int argc, char **argv) {
   std::setvbuf(stdout, nullptr, _IOLBF, 0);
   if (argc < 5 || argc % 2 != 1 || std::strcmp(argv[1], "--fusion") != 0 ||
       std::strcmp(argv[3], "--case") != 0 ||
-      (std::strcmp(argv[2], "on") != 0 && std::strcmp(argv[2], "off") != 0)) {
-    std::fprintf(stderr,
-                 "usage: %s --fusion on|off --case "
-                 "decode|prefill-last|prefill-all|prefill-empty|prefill-"
-                 "boundary|prefill-fallback [--tokens 1..17] [--slots top-k..experts] "
-                 "[--projections separate|fused] [--experts 8..64] "
-                 "[--top-k 2..8] [--stress on|off]\n",
-                 argv[0]);
+      (std::strcmp(argv[2], "on") != 0 && std::strcmp(argv[2], "off") != 0 &&
+       std::strcmp(argv[2], "default") != 0)) {
+    std::fprintf(
+        stderr,
+        "usage: %s --fusion default|on|off --case "
+        "decode|prefill-last|prefill-all|prefill-empty|prefill-"
+        "boundary|prefill-fallback [--tokens 1..17] [--slots top-k..experts] "
+        "[--projections separate|fused] [--experts 8..64] "
+        "[--top-k 2..8] [--stress on|off] "
+        "[--backend CUDA|Vulkan|Metal] [--device 0..1024]\n",
+        argv[0]);
     return 1;
   }
   try {
-    const bool fusion = std::strcmp(argv[2], "on") == 0;
+    const bool fusion = std::strcmp(argv[2], "off") != 0;
+    const char *backend = EXPERT_CACHE_GPU_BACKEND;
+    int device_index = 0;
     int tokens = 3, slots = used + 1;
     bool fused = false, stress = false;
     const bool decode = std::strcmp(argv[4], "decode") == 0;
@@ -493,6 +518,10 @@ int main(int argc, char **argv) {
         CHECK(std::strcmp(argv[i + 1], "on") == 0 ||
               std::strcmp(argv[i + 1], "off") == 0);
         stress = std::strcmp(argv[i + 1], "on") == 0;
+      } else if (std::strcmp(argv[i], "--backend") == 0) {
+        backend = argv[i + 1];
+      } else if (std::strcmp(argv[i], "--device") == 0) {
+        device_index = number(argv[i + 1], 0, 1024);
       } else {
         throw std::runtime_error("unknown option");
       }
@@ -514,23 +543,56 @@ int main(int argc, char **argv) {
     std::printf("GPU production MoE isolated case=%s fusion=%s tokens=%d "
                 "slots=%d projections=%s\n",
                 argv[4], argv[2], tokens, slots, fused ? "fused" : "separate");
+    CHECK(std::strcmp(backend, "CUDA") == 0 ||
+          std::strcmp(backend, "Vulkan") == 0 ||
+          std::strcmp(backend, "Metal") == 0);
     ggml_backend_load_all();
-    auto *reg = ggml_backend_metal_reg();
-    auto *dev = reg && ggml_backend_reg_dev_count(reg)
-                    ? ggml_backend_reg_dev_get(reg, 0)
+    auto *reg = ggml_backend_reg_by_name(backend);
+    auto *dev = reg && size_t(device_index) < ggml_backend_reg_dev_count(reg)
+                    ? ggml_backend_reg_dev_get(reg, size_t(device_index))
                     : nullptr;
     if (!dev) {
-      std::puts("SKIP: no Metal device");
+      std::printf(
+          "SKIP: no %s device at registry index %d (no CPU substitute)\n",
+          backend, device_index);
       return 77;
     }
+    const auto type = ggml_backend_dev_type(dev);
+    if (type != GGML_BACKEND_DEVICE_TYPE_GPU &&
+        type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+      std::printf("SKIP: %s registry device %d is not a native GPU\n", backend,
+                  device_index);
+      return 77;
+    }
+    std::printf("GPU backend=%s device=%s description=%s registry_index=%d\n",
+                ggml_backend_reg_name(reg), ggml_backend_dev_name(dev),
+                ggml_backend_dev_description(dev), device_index);
     fusion_api api(dev);
-    ggml_backend_ptr gpu(ggml_backend_dev_init(dev, nullptr)),
-        cpu(ggml_backend_cpu_init());
-    CHECK(gpu && cpu);
+    if (!api.handle) {
+      if (!fusion) {
+        std::printf("SKIP: %s does not expose the Metal fusion-off API; "
+                    "fusion was not disabled\n",
+                    backend);
+        return 77;
+      }
+      std::puts(
+          "GPU fusion=backend-default; fusion control/counters unsupported");
+    }
+    ggml_backend_ptr gpu(ggml_backend_dev_init(dev, nullptr));
+    if (!gpu) {
+      std::printf("SKIP: cannot initialize %s device %s (no CPU substitute)\n",
+                  backend, ggml_backend_dev_name(dev));
+      return 77;
+    }
+    CHECK(ggml_backend_get_device(gpu.get()) == dev);
+    ggml_backend_ptr cpu(ggml_backend_cpu_init());
+    CHECK(cpu);
     ggml_backend_cpu_set_n_threads(cpu.get(), 2);
     run(gpu.get(), cpu.get(), api, fusion, tokens, n_outputs, slots, fused,
         stress);
-    api.enable(api.handle, true);
+    if (api.handle) {
+      api.enable(api.handle, true);
+    }
     return 0;
   } catch (const std::exception &e) {
     std::fprintf(stderr, "%s\n", e.what());

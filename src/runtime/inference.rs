@@ -1827,7 +1827,7 @@ impl LlamaEngine {
             if config.gpu_layers > 0 && !gpu_available {
                 let compiled = backend_report(config.gpu_layers).compiled_backends.join(",");
                 return Err(format!(
-                    "GPU layers requested ({}) but no GPU backend is available (compiled={compiled}); check GPU/device access or build with --features metal (Apple) / --features cuda (NVIDIA). Use -g cpu to explicitly select CPU, or -mk mmap to opt into a warned CPU retry (long spellings are NSS-only)",
+                    "GPU layers requested ({}) but no GPU backend is available (compiled={compiled}); check GPU/device access or build with the matching Cargo feature: metal (macOS), cuda (NVIDIA), or vulkan (Linux/Windows). Use -g cpu to explicitly select CPU, or -mk mmap to opt into a warned CPU retry (long spellings are NSS-only)",
                     config.gpu_layers,
                 ));
             }

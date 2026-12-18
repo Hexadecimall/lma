@@ -29,7 +29,7 @@ powershell -File install/install.ps1 --desktop
 powershell -File install/install.ps1 --update --desktop
 ```
 
-These wrappers use the Python installer to build **only the CLI by default**, including `--update`, with locked release dependencies, a shared cached `target` directory, and **two Cargo jobs** by default. `--desktop` explicitly opts into building/installing both components for that invocation; saved or legacy desktop registrations do not opt future runs in. CLI-only runs leave existing desktop apps, bundles and launchers unchanged and need no Tauri/webview dependencies. No elevation, `sudo`, toolchain installation, PATH edits, or model downloads. macOS defaults to Metal; CLI-only `--cpu` omits explicit GPU features but may retain implicit llama Metal on Apple Silicon. Linux/Windows default to CPU, with optional `--cuda` requiring a compatible toolkit. With `--desktop`, macOS requires Metal and installs `~/Applications/lma.app`, ad-hoc signed when `codesign` is available—not Developer ID signed or notarized.
+These wrappers use the Python installer to build **only the CLI by default**, including `--update`, with locked release dependencies, a shared cached `target` directory, and **two Cargo jobs** by default. `--desktop` explicitly opts into building/installing both components for that invocation; saved or legacy desktop registrations do not opt future runs in. CLI-only runs leave existing desktop apps, bundles and launchers unchanged and need no Tauri/webview dependencies. No elevation, `sudo`, toolchain installation, PATH edits, or model downloads. macOS defaults to Metal; CLI-only `--cpu` omits explicit GPU features but may retain implicit llama Metal on Apple Silicon. Linux/Windows default to CPU; opt into `--cuda` or `--vulkan` with the matching SDK and driver. With `--desktop`, macOS requires Metal and installs `~/Applications/lma.app`, ad-hoc signed when `codesign` is available—not Developer ID signed or notarized.
 
 See **[installation, prerequisites, updates, and recovery](install/INSTALL.md)** for platform dependencies, install locations, build controls, and Windows staging. Rust must support **edition 2024**; native builds need a C/C++ compiler, CMake, and **libclang** for bindgen. Desktop additionally needs the platform webview dependencies and, on macOS, a working Metal compiler. Initial dependency downloads and native compilation can take a while.
 
@@ -41,10 +41,11 @@ For an optimized **CLI-only** build, use the standalone helper from the reposito
 rustc --edition=2024 build.rs -o lma-build && ./lma-build -j 2
 ./lma-build --cpu --dry-run               # Preview without building the app
 ./lma-build --portable -j 2              # Omit automatic host-CPU tuning
-./lma-build --cuda -j 2                  # NVIDIA on non-macOS; CUDA toolkit required
+./lma-build --cuda -j 2                  # Linux/Windows NVIDIA; CUDA toolkit required
+./lma-build --vulkan -j 2                # Linux/Windows; Vulkan SDK and glslc required
 ```
 
-`build.rs` is **not a Cargo build hook** (`package.build = false`). It launches build-time compiler/Cargo subprocesses, not inference subprocesses. The helper explicitly enables `vision,image-gen,speech`, plus `metal` on macOS or no explicit GPU feature elsewhere; `--cuda` opts into CUDA. Its `--cpu` omits explicit GPU features but **does not remove implicit Metal on Apple Silicon**; use runtime `lma s NAME -g cpu` to disable offload. Fetch, quantization, and browser chat are always included. It builds for the active Rust compiler's host, with output under `target/<host>/release/lma` (or the configured Cargo target directory; `.exe` on Windows).
+`build.rs` is **not a Cargo build hook** (`package.build = false`). It launches build-time compiler/Cargo subprocesses, not inference subprocesses. The helper explicitly enables `vision,image-gen,speech`, plus `metal` on macOS or no explicit GPU feature elsewhere; `--cuda` or `--vulkan` opts into that backend on Linux/Windows. Its `--cpu` omits explicit GPU features but **does not remove implicit Metal on Apple Silicon**; use runtime `lma s NAME -g cpu` to disable offload. Fetch, quantization, and browser chat are always included. It builds for the active Rust compiler's host, with output under `target/<host>/release/lma` (or the configured Cargo target directory; `.exe` on Windows).
 
 Host-CPU tuning (`target-cpu=native`) is the default and may produce binaries incompatible with older CPUs. Use `--portable` to omit that tuning; it preserves supplied flags rather than guaranteeing portability. `CARGO_ENCODED_RUSTFLAGS` takes precedence over `RUSTFLAGS`; existing flags are retained, and custom `target-cpu` settings require `--portable`. User `CARGO_PROFILE_RELEASE_*` environment overrides still apply. The helper sets native build profiles (`LLAMA_LIB_PROFILE` and `CMAKE_BUILD_TYPE`) to `Release`.
 
@@ -59,6 +60,7 @@ cargo build --locked --release --no-default-features # Text-only, not necessaril
 cargo build --locked --release --no-default-features --features vision # Vision without image-gen
 cargo build --locked --release --features metal    # Explicit Metal, including Candle
 cargo build --locked --release --features cuda     # NVIDIA; CUDA toolkit required
+cargo build --locked --release --features vulkan   # Vulkan for text/vision, not Candle
 cargo build --locked --release --manifest-path desktop/Cargo.toml # Native desktop
 ```
 
@@ -66,9 +68,9 @@ Direct Cargo release builds (without an explicit target) produce `target/release
 
 The explicit `metal` and `cuda` features enable the corresponding llama.cpp backend and, when `image-gen` or `speech` is enabled, Candle backend. **On Apple Silicon, llama-cpp-2's target dependency enables Metal even with root `--no-default-features`.** That flag removes vision/image generation/speech, not necessarily GPU support. Implicit llama.cpp Metal does not enable Candle Metal; use the explicit `metal` feature for that.
 
-**Serving defaults to all GPU layers when Metal or CUDA is compiled in, otherwise CPU.** `config::default_gpu_layers` also recognizes implicit Apple Silicon Metal. This is a compiled-backend policy, not a hardware/memory-fit guarantee: unavailable hardware can cause loading to fail. Root hosting flag `-g cpu` explicitly disables all model, KV/compute, and projector offload; `-g all` or a count requests GPU layers. Image generation has its own `-de auto` policy: try compiled CUDA, then Metal, then CPU; use `-de cpu` to force CPU there.
+**Serving defaults to all GPU layers when Metal, CUDA, Vulkan, or ROCm is compiled in, otherwise CPU.** See [Linux/Windows GPU builds and validation](docs/gpu-backends.md). `config::default_gpu_layers` also recognizes implicit Apple Silicon Metal. This is a compiled-backend policy, not a hardware/memory-fit guarantee: unavailable hardware can cause loading to fail. Root hosting flag `-g cpu` explicitly disables all model, KV/compute, and projector offload; `-g all` or a count requests GPU layers. Image generation has its own `-de auto` policy: try compiled CUDA, then Metal, then CPU; use `-de cpu` to force CPU there.
 
-Desktop is a **standalone Cargo package**, using `desktop/Cargo.toml` and `desktop/Cargo.lock`, not a root workspace member. It enables vision/image generation/speech and adds Metal on macOS; other platforms use CPU unless built with `--features cuda`. Its default `custom-protocol` feature enables `tauri/custom-protocol` so a plain Cargo build embeds the UI. If disabling desktop defaults, retain `--features tauri/custom-protocol`. Direct desktop builds normally output to `desktop/target/release/`; set `CARGO_TARGET_DIR` to share artifacts with root builds, as the installer and CI do.
+Desktop is a **standalone Cargo package**, using `desktop/Cargo.toml` and `desktop/Cargo.lock`, not a root workspace member. It enables vision/image generation/speech and adds Metal on macOS; Linux/Windows use CPU unless built with `--features cuda` or `--features vulkan`. Its default `custom-protocol` feature enables `tauri/custom-protocol` so a plain Cargo build embeds the UI. If disabling desktop defaults, retain `--features tauri/custom-protocol`. Direct desktop builds normally output to `desktop/target/release/`; set `CARGO_TARGET_DIR` to share artifacts with root builds, as the installer and CI do.
 
 ## Quick start
 
@@ -360,7 +362,7 @@ These are the canonical root flags for `lma s`, `lma c`, and `lma lh`. The backe
 | `-m NAME`, `-p FILE`       | Installed model or explicit local GGUF; positional names also work.                                                 |
 | `-o NAME`, `-or PATH`      | Installed Ollama selector and store override.                                                                       |
 | `-c N`, `-t auto\|N`       | Context tokens (4096; `8k` = 8192; minimum 2) and CPU threads (auto).                                               |
-| `-g all\|cpu\|N`           | Default `all` with compiled Metal/CUDA, otherwise `cpu`; `all` requests 999.                                        |
+| `-g all\|cpu\|N`           | Default `all` with compiled Metal/CUDA/Vulkan/ROCm, otherwise `cpu`; `all` requests 999.                            |
 | `-b N`, `-mh N`            | Batch (512) and micro-batch (`min(128, batch)`); micro-batch cannot exceed batch.                                   |
 | `-f auto\|on\|off`         | Flash attention; default `auto`.                                                                                    |
 | `-pr PATH`, `-ce NAME`     | Compatible vision projector and chat-template override.                                                             |

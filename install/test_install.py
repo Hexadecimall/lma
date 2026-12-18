@@ -32,6 +32,15 @@ if name == "ghx":
         print(os.environ.get("FAKE_STATUS", "working tree clean"))
     elif sys.argv[1] == "pull" and os.environ.get("FAKE_PULL_FAIL"):
         sys.exit(4)
+if name in ("glslc", "glslc.exe") and os.environ.get("FAKE_GLSLC_FAIL"):
+    print("fixture glslc cannot run", file=sys.stderr)
+    sys.exit(7)
+if name == "cmake" and "-S" in sys.argv:
+    source = pathlib.Path(sys.argv[sys.argv.index("-S") + 1])
+    assert "find_package(Vulkan REQUIRED COMPONENTS glslc)" in (source / "CMakeLists.txt").read_text()
+    if os.environ.get("FAKE_VULKAN_FAIL"):
+        print("Could NOT find Vulkan (missing: Vulkan_LIBRARY Vulkan_INCLUDE_DIR)", file=sys.stderr)
+        sys.exit(6)
 if name == "cargo":
     binary = sys.argv[sys.argv.index("--bin") + 1]
     if os.environ.get("FAKE_BUILD_FAIL") == binary:
@@ -69,7 +78,9 @@ class InstallerTests(unittest.TestCase):
             shutil.copy2(HERE / name, self.source / "install" / name)
         for name in ("Cargo.toml", "Cargo.lock", "desktop/Cargo.toml"):
             (self.source / name).write_text("fixture")
-        (self.source / "Cargo.toml").write_text('[package]\nname = "lma"\nversion = "1.2.3"\n\n[dependencies]\nother = "9.9.9"\n')
+        (self.source / "Cargo.toml").write_text(
+            '[package]\nname = "lma"\nversion = "1.2.3"\n\n[dependencies]\nother = "9.9.9"\n'
+        )
         for name, content in (
             ("LICENSE", "fixture lma license"),
             ("vendor/llama-cpp-sys-2/llama.cpp/LICENSE", "fixture llama.cpp license"),
@@ -89,6 +100,7 @@ class InstallerTests(unittest.TestCase):
             "codesign",
             "ghx",
             "nvcc",
+            "glslc",
         ):
             path = self.tools / tool
             path.write_text("#!" + sys.executable + "\n" + FAKE_TOOL)
@@ -103,6 +115,7 @@ class InstallerTests(unittest.TestCase):
             "ProgramFiles": str(self.base / "Program Files"),
             "FAKE_LOG": str(self.log),
             "FAKE_SYSTEM": "Linux",
+            "VULKAN_SDK": "",
         }
         self.stack = contextlib.ExitStack()
         self.addCleanup(self.stack.close)
@@ -167,8 +180,12 @@ class InstallerTests(unittest.TestCase):
         self.invoke("--desktop")
         config = json.loads((self.home / ".lma/source-install.json").read_text())
         self.assertIs(config["desktop"], True)
-        self.assertEqual(set(config["install_locations"]), {"cli", "desktop", "desktop_entry"})
-        self.assertEqual((self.home / ".local/bin/lma-desktop").read_text(), "new lma-desktop")
+        self.assertEqual(
+            set(config["install_locations"]), {"cli", "desktop", "desktop_entry"}
+        )
+        self.assertEqual(
+            (self.home / ".local/bin/lma-desktop").read_text(), "new lma-desktop"
+        )
         entry = (self.home / "data/applications/org.lma.app.desktop").read_text()
         self.assertIn('Exec="' + str(self.home), entry)
         commands = [c for c in self.commands() if c[0] == "cargo"]
@@ -183,12 +200,7 @@ class InstallerTests(unittest.TestCase):
             (app / "Contents/MacOS/lma-desktop").read_text(), "new lma-desktop"
         )
         self.assertIn("org.lma.app", (app / "Contents/Info.plist").read_text())
-        self.assertTrue(
-            (
-                self.home
-                / ".lma/source-install.json"
-            ).exists()
-        )
+        self.assertTrue((self.home / ".lma/source-install.json").exists())
         commands = self.commands()
         self.assertIn(
             "vision,image-gen,speech,metal",
@@ -211,6 +223,219 @@ class InstallerTests(unittest.TestCase):
         self.assertLess(
             commands.index(["ghx", "status"]), commands.index(["ghx", "pull", "origin"])
         )
+
+    def test_vulkan_linux_windows_install_package_and_saved_update(self):
+        for system in ("Linux", "Windows"):
+            with self.subTest(system=system):
+                self.invoke("--vulkan", "--jobs", "3", system=system)
+                config = json.loads(
+                    (self.home / ".lma/source-install.json").read_text()
+                )
+                self.assertEqual(config["backend"], "vulkan")
+                self.assertEqual(config["jobs"], 3)
+                self.log.unlink()
+                self.invoke("--update", system=system)
+                commands = self.commands()
+                builds = [c for c in commands if c[0] == "cargo"]
+                self.assertEqual(len(builds), 1)
+                self.assertIn("vision,image-gen,speech,vulkan", builds[0])
+                self.assertIn(["ghx", "pull", "origin"], commands)
+                self.assertEqual(builds[0][builds[0].index("--jobs") + 1], "3")
+                self.assertTrue(any(c[0] == "glslc" for c in commands))
+                probe = next(c for c in commands if c[0] == "cmake")
+                self.assertFalse(Path(probe[probe.index("-S") + 1]).exists())
+                destination = self.base / (system + "-vulkan-package")
+                self.invoke(
+                    "--package-dir",
+                    str(destination),
+                    "--backend",
+                    "vulkan",
+                    system=system,
+                )
+                manifest = next(destination.rglob("package-manifest.json"))
+                self.assertEqual(json.loads(manifest.read_text())["backend"], "vulkan")
+
+    def test_cuda_vulkan_desktop_feature_forwarding(self):
+        for backend in ("cuda", "vulkan"):
+            for system in ("Linux", "Windows"):
+                with self.subTest(backend=backend, system=system):
+                    self.invoke("--" + backend, "--desktop", system=system)
+                    builds = [c for c in self.commands() if c[0] == "cargo"][-2:]
+                    self.assertIn("vision,image-gen,speech," + backend, builds[0])
+                    self.assertEqual(builds[1][-2:], ["--features", backend])
+                    self.assertIn("tauri/custom-protocol", builds[1])
+
+    def test_vulkan_glslc_windows_sdk_bin_and_path_discovery(self):
+        original = shutil.which
+        sdk = self.base / "Vulkan SDK with spaces"
+        for name in ("Bin", "bin"):
+            with self.subTest(directory=name):
+                compiler = sdk / name / "glslc.exe"
+                compiler.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(self.tools / "glslc", compiler)
+                with (
+                    patch.dict(os.environ, {"VULKAN_SDK": str(sdk)}),
+                    patch.object(
+                        installer.shutil,
+                        "which",
+                        side_effect=lambda tool: (
+                            None if tool == "glslc" else original(tool)
+                        ),
+                    ),
+                ):
+                    self.invoke("--vulkan", system="Windows")
+                self.assertIn(["glslc.exe", "--version"], self.commands())
+                compiler.unlink()
+                self.log.unlink()
+        # A missing/stale SDK compiler must still allow a glslc on PATH.
+        with patch.dict(os.environ, {"VULKAN_SDK": str(sdk)}):
+            self.invoke("--vulkan", system="Windows")
+        self.assertIn(["glslc", "--version"], self.commands())
+
+    def test_vulkan_linux_sdk_compiler_without_path_entry(self):
+        sdk = self.base / "Linux Vulkan SDK with spaces"
+        compiler = sdk / "bin/glslc"
+        compiler.parent.mkdir(parents=True)
+        shutil.copy2(self.tools / "glslc", compiler)
+        original = shutil.which
+        with (
+            patch.dict(os.environ, {"VULKAN_SDK": str(sdk)}),
+            patch.object(
+                installer.shutil,
+                "which",
+                side_effect=lambda tool: None if tool == "glslc" else original(tool),
+            ),
+        ):
+            self.invoke("--vulkan")
+        self.assertIn(["glslc", "--version"], self.commands())
+        self.assertIn(
+            "vision,image-gen,speech,vulkan",
+            next(c for c in self.commands() if c[0] == "cargo"),
+        )
+
+    def test_cuda_missing_nvcc_still_fails_without_vulkan_probe(self):
+        original = shutil.which
+        before = self.snapshot()
+        with patch.object(
+            installer.shutil,
+            "which",
+            side_effect=lambda tool: None if tool == "nvcc" else original(tool),
+        ):
+            for system in ("Linux", "Windows"):
+                with (
+                    self.subTest(system=system),
+                    self.assertRaisesRegex(RuntimeError, "nvcc.*CUDA toolkit"),
+                ):
+                    self.invoke("--cuda", system=system)
+        self.assertEqual(self.commands(), [])
+        self.assertEqual(self.snapshot(), before)
+
+    def test_cpu_override_of_saved_vulkan_skips_gpu_checks(self):
+        self.invoke("--vulkan")
+        self.log.unlink()
+        original = shutil.which
+        with patch.object(
+            installer.shutil,
+            "which",
+            side_effect=lambda tool: (
+                None if tool in ("nvcc", "glslc") else original(tool)
+            ),
+        ):
+            self.invoke("--update", "--cpu")
+        self.assertIn(
+            "vision,image-gen,speech",
+            next(c for c in self.commands() if c[0] == "cargo"),
+        )
+        self.assertFalse(
+            any(c[0] in ("cmake", "glslc", "nvcc") for c in self.commands())
+        )
+        saved = json.loads((self.home / ".lma/source-install.json").read_text())
+        self.assertEqual(saved["backend"], "cpu")
+
+    def test_vulkan_missing_glslc_fails_before_build_or_registration(self):
+        original = shutil.which
+        before = self.snapshot()
+        with patch.object(
+            installer.shutil,
+            "which",
+            side_effect=lambda tool: None if tool == "glslc" else original(tool),
+        ):
+            for system in ("Linux", "Windows"):
+                with (
+                    self.subTest(system=system),
+                    self.assertRaisesRegex(
+                        RuntimeError, "glslc.*Install the Vulkan SDK"
+                    ) as caught,
+                ):
+                    self.invoke("--vulkan", system=system)
+                self.assertIn("VULKAN_SDK", str(caught.exception))
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.commands(), [])
+
+    def test_vulkan_unusable_compiler_or_missing_sdk_loader_never_builds_or_falls_back(
+        self,
+    ):
+        self.invoke()
+        registration = self.home / ".lma/source-install.json"
+        before = registration.read_bytes()
+        installed = (self.home / ".local/bin/lma").read_bytes()
+        for failure, detail in (
+            ("FAKE_GLSLC_FAIL", "glslc cannot run"),
+            ("FAKE_VULKAN_FAIL", "Vulkan_LIBRARY"),
+        ):
+            for system in ("Linux", "Windows"):
+                with self.subTest(failure=failure, system=system):
+                    self.log.unlink()
+                    with (
+                        patch.dict(os.environ, {failure: "1"}),
+                        self.assertRaisesRegex(
+                            RuntimeError, "Vulkan prerequisite validation failed"
+                        ) as caught,
+                    ):
+                        self.invoke("--vulkan", system=system)
+                    self.assertIn(detail, str(caught.exception))
+                    self.assertIn("VULKAN_SDK", str(caught.exception))
+                    self.assertFalse(any(c[0] == "cargo" for c in self.commands()))
+                    self.assertEqual(registration.read_bytes(), before)
+                    self.assertEqual(
+                        (self.home / ".local/bin/lma").read_bytes(), installed
+                    )
+                    if failure == "FAKE_VULKAN_FAIL":
+                        probe = next(c for c in self.commands() if c[0] == "cmake")
+                        self.assertFalse(Path(probe[probe.index("-S") + 1]).exists())
+
+    def test_vulkan_dry_runs_need_no_tools_and_write_nothing(self):
+        before = self.snapshot()
+        with patch.object(installer.shutil, "which", return_value=None):
+            for system in ("Linux", "Windows"):
+                self.invoke("--vulkan", "--dry-run", system=system)
+                self.invoke(
+                    "--vulkan",
+                    "--package-dir",
+                    str(self.base / "preview"),
+                    "--dry-run",
+                    system=system,
+                )
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.commands(), [])
+        self.assertIn("vision,image-gen,speech,vulkan", self.output.getvalue())
+
+    def test_vulkan_cuda_mutually_exclusive_and_help(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            for args in (
+                ("--vulkan", "--cuda"),
+                ("--cpu", "--vulkan"),
+                ("--backend", "vulkan", "--cuda"),
+            ):
+                with self.subTest(args=args), self.assertRaises(SystemExit) as caught:
+                    self.invoke(*args)
+                self.assertEqual(caught.exception.code, 2)
+        with self.assertRaises(SystemExit) as caught:
+            self.invoke("--help")
+        self.assertEqual(caught.exception.code, 0)
+        for word in ("--vulkan", "--cuda", "glslc", "Linux/Windows"):
+            self.assertIn(word, self.output.getvalue())
+        self.assertEqual(self.commands(), [])
 
     def test_update_dry_run_never_pulls_or_builds(self):
         self.invoke("--update", "--dry-run")
@@ -314,8 +539,10 @@ class InstallerTests(unittest.TestCase):
         shutil.rmtree(self.source / "desktop")
         (self.source / "install/Info.plist").unlink()
         original = shutil.which
+
         def without_webview(tool):
             return None if tool in ("pkg-config", "codesign") else original(tool)
+
         with patch.object(installer.shutil, "which", side_effect=without_webview):
             for system in ("Linux", "Darwin", "Windows", "FreeBSD"):
                 with self.subTest(system=system):
@@ -325,11 +552,17 @@ class InstallerTests(unittest.TestCase):
                     builds = [c for c in self.commands() if c[0] == "cargo"]
                     self.assertEqual(len(builds), 1)
                     self.assertEqual(builds[0][builds[0].index("--bin") + 1], "lma")
-                    self.assertFalse(any(c[0] in ("pkg-config", "codesign") for c in self.commands()))
-                    config = json.loads((self.home / ".lma/source-install.json").read_text())
+                    self.assertFalse(
+                        any(c[0] in ("pkg-config", "codesign") for c in self.commands())
+                    )
+                    config = json.loads(
+                        (self.home / ".lma/source-install.json").read_text()
+                    )
                     self.assertIs(config["desktop"], False)
                     self.assertEqual(set(config["install_locations"]), {"cli"})
-                    self.assertEqual(config["backend"], "metal" if system == "Darwin" else "cpu")
+                    self.assertEqual(
+                        config["backend"], "metal" if system == "Darwin" else "cpu"
+                    )
                     self.assertFalse((self.home / "Applications").exists())
 
     def test_mac_cli_cpu_and_backend_platform_validation(self):
@@ -338,11 +571,22 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(len(builds), 1)
         self.assertIn("vision,image-gen,speech", builds[0])
         self.assertNotIn(["xcrun", "--find", "metal"], self.commands())
-        for backend in ("--cpu", "--cuda"):
+        for backend in ("--cpu", "--cuda", "--vulkan"):
             with self.assertRaisesRegex(RuntimeError, "always enables Metal"):
                 self.invoke("--desktop", backend, system="Darwin")
+        for mode in ([], ["--package-dir", str(self.base / "invalid-mac-package")]):
+            for backend in ("cuda", "vulkan"):
+                with (
+                    self.subTest(mode=mode, backend=backend),
+                    self.assertRaisesRegex(
+                        RuntimeError, "supported only on Linux/Windows"
+                    ),
+                ):
+                    self.invoke(*mode, "--backend", backend, system="Darwin")
         for system in ("Linux", "Windows"):
-            with self.assertRaisesRegex(RuntimeError, "Metal is supported only on macOS"):
+            with self.assertRaisesRegex(
+                RuntimeError, "Metal is supported only on macOS"
+            ):
                 self.invoke("--backend", "metal", system=system)
 
     def test_cli_runs_and_updates_preserve_old_desktop_and_ignore_saved_opt_in(self):
@@ -370,7 +614,9 @@ class InstallerTests(unittest.TestCase):
                         self.assertEqual(old.read_text(), "keep old desktop")
                         if entry:
                             self.assertEqual(entry.read_text(), "keep launcher")
-                        self.assertEqual(len([c for c in self.commands() if c[0] == "cargo"]), 1)
+                        self.assertEqual(
+                            len([c for c in self.commands() if c[0] == "cargo"]), 1
+                        )
                         saved = json.loads(registration.read_text())
                         self.assertIs(saved["desktop"], False)
                         self.assertEqual(set(saved["install_locations"]), {"cli"})
@@ -384,7 +630,11 @@ class InstallerTests(unittest.TestCase):
 
     def test_desktop_prerequisites_only_required_on_opt_in(self):
         original = shutil.which
-        with patch.object(installer.shutil, "which", side_effect=lambda tool: None if tool == "pkg-config" else original(tool)):
+        with patch.object(
+            installer.shutil,
+            "which",
+            side_effect=lambda tool: None if tool == "pkg-config" else original(tool),
+        ):
             self.invoke()
             with self.assertRaisesRegex(RuntimeError, "pkg-config"):
                 self.invoke("--desktop")
@@ -401,7 +651,10 @@ class InstallerTests(unittest.TestCase):
         for value in (None, 0, 1, "false", [], {}):
             saved["desktop"] = value
             registration.write_text(json.dumps(saved))
-            with self.subTest(value=value), self.assertRaisesRegex(RuntimeError, "desktop must be a boolean"):
+            with (
+                self.subTest(value=value),
+                self.assertRaisesRegex(RuntimeError, "desktop must be a boolean"),
+            ):
                 self.invoke("--update")
         self.assertEqual(self.commands(), [])
 
@@ -415,10 +668,12 @@ class InstallerTests(unittest.TestCase):
         (pending / "lma-desktop.exe").write_text("stale staged desktop")
         binary.write_text("running old cli")
         original = os.replace
+
         def locked(source, destination):
             if Path(destination) == binary and Path(source).name == "new":
                 raise PermissionError("running exe")
             return original(source, destination)
+
         with patch.object(installer.os, "replace", side_effect=locked):
             with self.assertRaisesRegex(RuntimeError, "--apply-staged"):
                 self.invoke(system="Windows")
@@ -428,7 +683,13 @@ class InstallerTests(unittest.TestCase):
         self.assertIs(staged["desktop"], False)
         self.assertEqual(set(staged["install_locations"]), {"cli"})
         self.log.unlink()
-        for args in (("--desktop",), ("--cpu",), ("--cuda",), ("--backend", "cpu"), ("--jobs", "2")):
+        for args in (
+            ("--desktop",),
+            ("--cpu",),
+            ("--cuda",),
+            ("--backend", "cpu"),
+            ("--jobs", "2"),
+        ):
             with self.assertRaisesRegex(RuntimeError, "do not override"):
                 self.invoke("--apply-staged", *args, system="Windows")
         for value in (None, 0, 1, "false", [], {}):
@@ -500,7 +761,8 @@ class InstallerTests(unittest.TestCase):
             (release / name).write_text("stale")
         original_source = {
             p.relative_to(self.source): p.read_bytes()
-            for p in self.source.rglob("*") if p.is_file() and "target" not in p.relative_to(self.source).parts
+            for p in self.source.rglob("*")
+            if p.is_file() and "target" not in p.relative_to(self.source).parts
         }
         for system in ("Linux", "Darwin", "FreeBSD", "Windows"):
             with self.subTest(system=system):
@@ -508,41 +770,94 @@ class InstallerTests(unittest.TestCase):
                     self.log.unlink()
                 stage = self.base / ("package " + system)
                 self.invoke("--package-dir", str(stage), system=system)
-                root = stage / ("lma" if system == "Windows" else "usr" if system == "Linux" else "usr/local")
+                root = stage / (
+                    "lma"
+                    if system == "Windows"
+                    else "usr"
+                    if system == "Linux"
+                    else "usr/local"
+                )
                 suffix = ".exe" if system == "Windows" else ""
                 self.assertEqual((root / ("bin/lma" + suffix)).read_text(), "new lma")
-                self.assertEqual((root / "share/lma/appicon.png").read_text(), "fixture png")
-                self.assertEqual((root / "share/lma/icon.ico").read_text(), "fixture ico")
-                self.assertEqual((root / "share/licenses/lma/LICENSE").read_text(), "fixture lma license")
-                self.assertEqual((root / "share/licenses/lma/llama.cpp/LICENSE").read_text(), "fixture llama.cpp license")
-                manifest = json.loads((root / "share/lma/package-manifest.json").read_text())
-                expected_prefix = str(Path(os.environ["ProgramFiles"]) / "lma") if system == "Windows" else "/usr" if system == "Linux" else "/usr/local"
+                self.assertEqual(
+                    (root / "share/lma/appicon.png").read_text(), "fixture png"
+                )
+                self.assertEqual(
+                    (root / "share/lma/icon.ico").read_text(), "fixture ico"
+                )
+                self.assertEqual(
+                    (root / "share/licenses/lma/LICENSE").read_text(),
+                    "fixture lma license",
+                )
+                self.assertEqual(
+                    (root / "share/licenses/lma/llama.cpp/LICENSE").read_text(),
+                    "fixture llama.cpp license",
+                )
+                manifest = json.loads(
+                    (root / "share/lma/package-manifest.json").read_text()
+                )
+                expected_prefix = (
+                    str(Path(os.environ["ProgramFiles"]) / "lma")
+                    if system == "Windows"
+                    else "/usr"
+                    if system == "Linux"
+                    else "/usr/local"
+                )
                 self.assertEqual(manifest["prefix"], expected_prefix)
                 self.assertEqual(manifest["platform"], system)
                 self.assertEqual(manifest["version"], "1.2.3")
                 self.assertEqual(manifest["components"], ["cli"])
-                self.assertEqual(manifest["backend"], "metal" if system == "Darwin" else "cpu")
+                self.assertEqual(
+                    manifest["backend"], "metal" if system == "Darwin" else "cpu"
+                )
                 self.assertIs(manifest["source_registration"], False)
                 self.assertNotIn("source_dir", manifest)
                 self.assertIn("statically linked", manifest["runtime_libraries"])
-                actual = sorted(p.relative_to(stage).as_posix() for p in stage.rglob("*") if p.is_file())
-                expected = sorted((root / name).relative_to(stage).as_posix() for name in (
-                    "bin/lma" + suffix, "share/lma/appicon.png", "share/lma/icon.ico",
-                    "share/licenses/lma/LICENSE", "share/licenses/lma/llama.cpp/LICENSE",
-                    "share/lma/package-manifest.json",
-                ))
+                actual = sorted(
+                    p.relative_to(stage).as_posix()
+                    for p in stage.rglob("*")
+                    if p.is_file()
+                )
+                expected = sorted(
+                    (root / name).relative_to(stage).as_posix()
+                    for name in (
+                        "bin/lma" + suffix,
+                        "share/lma/appicon.png",
+                        "share/lma/icon.ico",
+                        "share/licenses/lma/LICENSE",
+                        "share/licenses/lma/llama.cpp/LICENSE",
+                        "share/lma/package-manifest.json",
+                    )
+                )
                 self.assertEqual(actual, expected)
                 self.assertEqual(manifest["files"], expected)
-                self.assertFalse(any(p.name in ("lib", "lma.app", installer.CONFIG_NAME) for p in stage.rglob("*")))
+                self.assertFalse(
+                    any(
+                        p.name in ("lib", "lma.app", installer.CONFIG_NAME)
+                        for p in stage.rglob("*")
+                    )
+                )
                 self.assertEqual(list(self.home.iterdir()), [])
                 builds = [c for c in self.commands() if c[0] == "cargo"]
-                self.assertEqual(builds, installer.build_commands(self.source, manifest["backend"], 2))
-                self.assertFalse(any(c[0] in ("ghx", "codesign", "pkg-config") for c in self.commands()))
+                self.assertEqual(
+                    builds,
+                    installer.build_commands(self.source, manifest["backend"], 2),
+                )
+                self.assertFalse(
+                    any(
+                        c[0] in ("ghx", "codesign", "pkg-config")
+                        for c in self.commands()
+                    )
+                )
                 self.assertFalse((self.source / "target/.source-install-lock").exists())
-        self.assertEqual(original_source, {
-            p.relative_to(self.source): p.read_bytes()
-            for p in self.source.rglob("*") if p.is_file() and "target" not in p.relative_to(self.source).parts
-        })
+        self.assertEqual(
+            original_source,
+            {
+                p.relative_to(self.source): p.read_bytes()
+                for p in self.source.rglob("*")
+                if p.is_file() and "target" not in p.relative_to(self.source).parts
+            },
+        )
 
     def test_package_desktop_is_plain_binary_on_every_supported_host(self):
         (self.source / "install/Info.plist").unlink()
@@ -550,31 +865,72 @@ class InstallerTests(unittest.TestCase):
             with self.subTest(system=system):
                 stage = self.base / ("desktop-package-" + system)
                 self.invoke("--package-dir", str(stage), "--desktop", system=system)
-                root = stage / ("lma" if system == "Windows" else "usr" if system == "Linux" else "usr/local")
+                root = stage / (
+                    "lma"
+                    if system == "Windows"
+                    else "usr"
+                    if system == "Linux"
+                    else "usr/local"
+                )
                 suffix = ".exe" if system == "Windows" else ""
-                self.assertEqual((root / ("bin/lma-desktop" + suffix)).read_text(), "new lma-desktop")
-                self.assertEqual(json.loads((root / "share/lma/package-manifest.json").read_text())["components"], ["cli", "desktop"])
-                self.assertFalse(any(p.suffix in (".app", ".desktop") for p in stage.rglob("*")))
+                self.assertEqual(
+                    (root / ("bin/lma-desktop" + suffix)).read_text(), "new lma-desktop"
+                )
+                self.assertEqual(
+                    json.loads((root / "share/lma/package-manifest.json").read_text())[
+                        "components"
+                    ],
+                    ["cli", "desktop"],
+                )
+                self.assertFalse(
+                    any(p.suffix in (".app", ".desktop") for p in stage.rglob("*"))
+                )
                 self.assertEqual(list(self.home.iterdir()), [])
         self.assertFalse(any(c[0] == "codesign" for c in self.commands()))
 
     def test_package_prefix_override_and_no_local_environment_dependency(self):
         for system in ("Linux", "Darwin", "FreeBSD", "Windows"):
-            with self.subTest(system=system), patch.dict(os.environ, {"LOCALAPPDATA": "", "XDG_DATA_HOME": "relative", "ProgramFiles": ""}):
+            with (
+                self.subTest(system=system),
+                patch.dict(
+                    os.environ,
+                    {
+                        "LOCALAPPDATA": "",
+                        "XDG_DATA_HOME": "relative",
+                        "ProgramFiles": "",
+                    },
+                ),
+            ):
                 stage = self.base / ("custom-" + system)
                 prefix = self.base / "final tree/custom-lma"
-                self.invoke("--package-dir", str(stage), "--prefix", str(prefix), system=system)
-                root = stage / (prefix.name if system == "Windows" else prefix.relative_to(prefix.anchor))
+                self.invoke(
+                    "--package-dir", str(stage), "--prefix", str(prefix), system=system
+                )
+                root = stage / (
+                    prefix.name
+                    if system == "Windows"
+                    else prefix.relative_to(prefix.anchor)
+                )
                 suffix = ".exe" if system == "Windows" else ""
                 self.assertTrue((root / ("bin/lma" + suffix)).is_file())
                 self.assertFalse(prefix.exists())
-                self.assertEqual(json.loads((root / "share/lma/package-manifest.json").read_text())["prefix"], str(prefix))
+                self.assertEqual(
+                    json.loads((root / "share/lma/package-manifest.json").read_text())[
+                        "prefix"
+                    ],
+                    str(prefix),
+                )
         self.assertEqual(list(self.home.iterdir()), [])
 
     def test_package_windows_requires_program_files_only_for_default(self):
         with patch.dict(os.environ, {"ProgramFiles": ""}):
             with self.assertRaisesRegex(RuntimeError, "ProgramFiles must be set"):
-                self.invoke("--package-dir", str(self.base / "stage"), "--dry-run", system="Windows")
+                self.invoke(
+                    "--package-dir",
+                    str(self.base / "stage"),
+                    "--dry-run",
+                    system="Windows",
+                )
         self.assertEqual(self.commands(), [])
 
     def test_package_dry_run_missing_licenses_and_outputs_writes_nothing(self):
@@ -582,7 +938,11 @@ class InstallerTests(unittest.TestCase):
         (self.source / "vendor/llama-cpp-sys-2/llama.cpp/LICENSE").unlink()
         (self.source / "desktop/icons/icon.png").unlink()
         before = self.snapshot()
-        with patch.object(installer, "require_tools", side_effect=AssertionError("must not check tools")):
+        with patch.object(
+            installer,
+            "require_tools",
+            side_effect=AssertionError("must not check tools"),
+        ):
             for system in ("Linux", "Darwin", "FreeBSD", "Windows"):
                 with self.subTest(system=system):
                     self.output.seek(0)
@@ -590,12 +950,25 @@ class InstallerTests(unittest.TestCase):
                     stage = self.base / ("dry-" + system)
                     self.invoke("--package-dir", str(stage), "--dry-run", system=system)
                     text = self.output.getvalue()
-                    root = stage / ("lma" if system == "Windows" else "usr" if system == "Linux" else "usr/local")
+                    root = stage / (
+                        "lma"
+                        if system == "Windows"
+                        else "usr"
+                        if system == "Linux"
+                        else "usr/local"
+                    )
                     self.assertIn(str(root / "share/licenses/lma/LICENSE"), text)
-                    self.assertIn(str(root / "share/licenses/lma/llama.cpp/LICENSE"), text)
+                    self.assertIn(
+                        str(root / "share/licenses/lma/llama.cpp/LICENSE"), text
+                    )
                     self.assertIn(str(root / "share/lma/appicon.png"), text)
                     self.assertIn(str(root / "share/lma/package-manifest.json"), text)
-                    self.assertIn(str(root / ("bin/lma.exe" if system == "Windows" else "bin/lma")), text)
+                    self.assertIn(
+                        str(
+                            root / ("bin/lma.exe" if system == "Windows" else "bin/lma")
+                        ),
+                        text,
+                    )
                     self.assertIn("Defaults: CLI only; jobs: 2; backend:", text)
                     self.assertIn("--locked --release --jobs 2", text)
                     self.assertNotIn("lma-desktop", text)
@@ -604,7 +977,12 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(self.commands(), [])
 
     def test_package_license_and_asset_requirements_fail_before_build(self):
-        for name in ("LICENSE", "vendor/llama-cpp-sys-2/llama.cpp/LICENSE", "desktop/icons/icon.png", "desktop/icons/icon.ico"):
+        for name in (
+            "LICENSE",
+            "vendor/llama-cpp-sys-2/llama.cpp/LICENSE",
+            "desktop/icons/icon.png",
+            "desktop/icons/icon.ico",
+        ):
             file = self.source / name
             content = file.read_bytes()
             for kind in ("missing", "empty", "directory", "symlink"):
@@ -620,7 +998,9 @@ class InstallerTests(unittest.TestCase):
                     elif kind == "symlink":
                         file.symlink_to(self.source / "Cargo.toml")
                     try:
-                        with self.assertRaisesRegex(RuntimeError, "nonempty regular|symlink"):
+                        with self.assertRaisesRegex(
+                            RuntimeError, "nonempty regular|symlink"
+                        ):
                             self.invoke("--package-dir", str(self.base / "bad-license"))
                         self.assertFalse((self.base / "bad-license").exists())
                         self.assertFalse((self.source / "target").exists())
@@ -654,10 +1034,23 @@ class InstallerTests(unittest.TestCase):
         dangling = self.base / "dangling"
         dangling.symlink_to(self.base / "missing")
         for destination in (
-            Path("relative"), self.base / ".." / "escape", Path("/"),
-            existing, empty, file, link, dangling, link / "new", dangling / "new",
-            self.source, self.source / "new", self.source / "target/new",
-            self.home, self.base, self.home / ".lma/new", self.base / "missing-parent/new",
+            Path("relative"),
+            self.base / ".." / "escape",
+            Path("/"),
+            existing,
+            empty,
+            file,
+            link,
+            dangling,
+            link / "new",
+            dangling / "new",
+            self.source,
+            self.source / "new",
+            self.source / "target/new",
+            self.home,
+            self.base,
+            self.home / ".lma/new",
+            self.base / "missing-parent/new",
         ):
             with self.subTest(destination=destination):
                 before = self.snapshot()
@@ -673,20 +1066,44 @@ class InstallerTests(unittest.TestCase):
         link.symlink_to(self.base, target_is_directory=True)
         file = self.base / "prefix-file"
         file.write_text("not a directory")
-        for prefix in ("relative", "/", str(self.base / ".." / "escape"), str(link), str(link / "child"), str(file), str(file / "child")):
-            with self.subTest(prefix=prefix), self.assertRaisesRegex(RuntimeError, "--prefix"):
-                self.invoke("--package-dir", str(self.base / "stage"), "--prefix", prefix)
+        for prefix in (
+            "relative",
+            "/",
+            str(self.base / ".." / "escape"),
+            str(link),
+            str(link / "child"),
+            str(file),
+            str(file / "child"),
+        ):
+            with (
+                self.subTest(prefix=prefix),
+                self.assertRaisesRegex(RuntimeError, "--prefix"),
+            ):
+                self.invoke(
+                    "--package-dir", str(self.base / "stage"), "--prefix", prefix
+                )
         with self.assertRaisesRegex(RuntimeError, "only valid with --package-dir"):
             self.invoke("--prefix", "/usr")
-        for args in (("--update",), ("--apply-staged",), ("--config-dir", str(self.home / "config"))):
-            with self.subTest(args=args), self.assertRaisesRegex(RuntimeError, "cannot be combined"):
+        for args in (
+            ("--update",),
+            ("--apply-staged",),
+            ("--config-dir", str(self.home / "config")),
+        ):
+            with (
+                self.subTest(args=args),
+                self.assertRaisesRegex(RuntimeError, "cannot be combined"),
+            ):
                 self.invoke("--package-dir", str(self.base / "stage"), *args)
         self.assertEqual(self.commands(), [])
         self.assertFalse((self.source / "target").exists())
 
     def test_package_failures_leave_local_install_and_package_parent_untouched(self):
         self.invoke("--desktop")
-        home_before = {p.relative_to(self.home): p.read_bytes() for p in self.home.rglob("*") if p.is_file()}
+        home_before = {
+            p.relative_to(self.home): p.read_bytes()
+            for p in self.home.rglob("*")
+            if p.is_file()
+        }
         stage = self.base / "failed-package"
         original_copy = shutil.copy2
 
@@ -698,11 +1115,21 @@ class InstallerTests(unittest.TestCase):
         for failure in ("build", "copy", "rename", "manifest"):
             with self.subTest(failure=failure), contextlib.ExitStack() as stack:
                 if failure == "build":
-                    stack.enter_context(patch.dict(os.environ, {"FAKE_BUILD_FAIL": "lma-desktop"}))
+                    stack.enter_context(
+                        patch.dict(os.environ, {"FAKE_BUILD_FAIL": "lma-desktop"})
+                    )
                 elif failure == "copy":
-                    stack.enter_context(patch.object(installer.shutil, "copy2", side_effect=fail_copy))
+                    stack.enter_context(
+                        patch.object(installer.shutil, "copy2", side_effect=fail_copy)
+                    )
                 elif failure == "rename":
-                    stack.enter_context(patch.object(installer.os, "rename", side_effect=OSError("injected rename failure")))
+                    stack.enter_context(
+                        patch.object(
+                            installer.os,
+                            "rename",
+                            side_effect=OSError("injected rename failure"),
+                        )
+                    )
                 else:
                     original_write = Path.write_text
 
@@ -717,7 +1144,14 @@ class InstallerTests(unittest.TestCase):
                 self.assertFalse(stage.exists())
                 self.assertFalse(list(self.base.glob(".lma-package-*")))
                 self.assertFalse((self.source / "target/.source-install-lock").exists())
-                self.assertEqual(home_before, {p.relative_to(self.home): p.read_bytes() for p in self.home.rglob("*") if p.is_file()})
+                self.assertEqual(
+                    home_before,
+                    {
+                        p.relative_to(self.home): p.read_bytes()
+                        for p in self.home.rglob("*")
+                        if p.is_file()
+                    },
+                )
 
     def test_package_destination_created_during_copy_is_not_replaced(self):
         stage = self.base / "raced-package"
@@ -764,6 +1198,7 @@ class InstallerTests(unittest.TestCase):
         binary = self.source / "target/release/lma"
         license_before = (self.source / "LICENSE").read_bytes()
         for kind in ("missing", "empty", "symlink"):
+
             def bad_output(command, cwd, capture=False):
                 result = original(command, cwd, capture)
                 if command[0] == "cargo":
@@ -774,7 +1209,10 @@ class InstallerTests(unittest.TestCase):
                         binary.symlink_to(self.source / "LICENSE")
                 return result
 
-            with self.subTest(kind=kind), patch.object(installer, "run", side_effect=bad_output):
+            with (
+                self.subTest(kind=kind),
+                patch.object(installer, "run", side_effect=bad_output),
+            ):
                 with self.assertRaisesRegex(RuntimeError, "nonempty regular|symlink"):
                     self.invoke("--package-dir", str(self.base / "bad-output"))
                 self.assertFalse((self.base / "bad-output").exists())
@@ -796,7 +1234,13 @@ class InstallerTests(unittest.TestCase):
     def test_package_desktop_dry_run_has_all_binary_destinations(self):
         (self.source / "LICENSE").write_text("")
         before = self.snapshot()
-        self.invoke("--package-dir", str(self.base / "desktop-preview"), "--desktop", "--dry-run", system="Darwin")
+        self.invoke(
+            "--package-dir",
+            str(self.base / "desktop-preview"),
+            "--desktop",
+            "--dry-run",
+            system="Darwin",
+        )
         text = self.output.getvalue()
         for name in ("lma", "lma-desktop"):
             self.assertIn(str(self.base / "desktop-preview/usr/local/bin" / name), text)
@@ -816,8 +1260,17 @@ class InstallerTests(unittest.TestCase):
 
     def test_freebsd_is_experimental_cpu_cli_only_for_both_modes(self):
         for mode in ([], ["--package-dir", str(self.base / "freebsd")]):
-            for options in (["--desktop"], ["--cuda"], ["--backend", "metal"]):
-                with self.subTest(mode=mode, options=options), self.assertRaisesRegex(RuntimeError, "CPU CLI only"):
+            for options in (
+                ["--desktop"],
+                ["--cuda"],
+                ["--vulkan"],
+                ["--backend", "vulkan"],
+                ["--backend", "metal"],
+            ):
+                with (
+                    self.subTest(mode=mode, options=options),
+                    self.assertRaisesRegex(RuntimeError, "CPU CLI only"),
+                ):
                     self.invoke(*mode, *options, system="FreeBSD")
         self.assertEqual(self.commands(), [])
         self.invoke(system="FreeBSD")

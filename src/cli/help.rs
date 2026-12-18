@@ -386,7 +386,7 @@ MODEL & SPEED
       -ce NAME
                         auto (default), native, plain, or a built-in format
                         Examples: chatml, llama3, gemma, gemma4, phi3, mistral-v7
-      -g all|cpu|N    GPU layers (default: all in Metal/CUDA builds, else cpu)
+      -g all|cpu|N    GPU layers (default: all with Metal/CUDA/Vulkan/ROCm, else cpu)
                         cpu/0 disables model, KV/compute, and projector offload
   -c N       Context size (default: 4096; 8k = 8192; minimum: 2)
   -t auto|N  CPU threads (default: available logical CPUs)
@@ -427,7 +427,8 @@ MODEL RESOLUTION
 BACKEND SELECTION
   The pinned llama.cpp wrapper also compiles Metal on Apple Silicon without
   the root metal feature; --no-default-features is not CPU-only there.
-  Metal/CUDA builds prefer GPU; CPU-only builds default to CPU. GPU requests
+  Metal/CUDA/Vulkan/ROCm builds prefer GPU; CPU-only builds default to CPU.
+  GPU requests
   fail if no GPU is available, unless -mk mmap explicitly allows
   a warned CPU retry. Build features and requested layers are not proof of
   actual placement: inspect native device, offloaded-layer, and buffer logs.
@@ -646,7 +647,7 @@ MODEL & SPEED (same flags and validation as serve; model is optional here)
       -pr FILE   Vision projector; -pr is an alias
       -ce NAME
                          auto (default), native, plain, or chatml/llama3/gemma4
-      -g all|cpu|N    Default: all in Metal/CUDA builds, else cpu
+      -g all|cpu|N    Default: all with Metal/CUDA/Vulkan/ROCm, else cpu
   -c N        Context tokens (default: 4096; accepts 8k)
   -t auto|N   CPU threads
       -b N, -mh N, -f on|off|auto
