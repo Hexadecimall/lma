@@ -137,12 +137,12 @@ jobs:
       # Enable portable x86-64-v3 SIMD (Haswell 2013+ / Ryzen) on Linux & Windows
       # while keeping GGML_NATIVE=OFF so binaries stay portable across machines.
       GGML_NATIVE: "OFF"
-      GGML_SSE42: ${{ runner.os != 'macOS' && 'ON' || 'OFF' }}
-      GGML_AVX: ${{ runner.os != 'macOS' && 'ON' || 'OFF' }}
-      GGML_AVX2: ${{ runner.os != 'macOS' && 'ON' || 'OFF' }}
-      GGML_BMI2: ${{ runner.os != 'macOS' && 'ON' || 'OFF' }}
-      GGML_FMA: ${{ runner.os != 'macOS' && 'ON' || 'OFF' }}
-      GGML_F16C: ${{ runner.os != 'macOS' && 'ON' || 'OFF' }}
+      GGML_SSE42: ${{ matrix.target != 'aarch64-apple-darwin' && 'ON' || 'OFF' }}
+      GGML_AVX: ${{ matrix.target != 'aarch64-apple-darwin' && 'ON' || 'OFF' }}
+      GGML_AVX2: ${{ matrix.target != 'aarch64-apple-darwin' && 'ON' || 'OFF' }}
+      GGML_BMI2: ${{ matrix.target != 'aarch64-apple-darwin' && 'ON' || 'OFF' }}
+      GGML_FMA: ${{ matrix.target != 'aarch64-apple-darwin' && 'ON' || 'OFF' }}
+      GGML_F16C: ${{ matrix.target != 'aarch64-apple-darwin' && 'ON' || 'OFF' }}
       GGML_METAL_EMBED_LIBRARY: "ON"
       RELEASE_TAG: ${{ needs.validate.outputs.tag }}
       RELEASE_TARGET: ${{ matrix.target }}
