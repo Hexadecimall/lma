@@ -397,7 +397,7 @@ fn start_platform(stop: Arc<AtomicBool>, tx: mpsc::Sender<Vec<u8>>) -> Result<Mi
         fn CloseHandle(handle: *mut c_void) -> i32;
     }
 
-    let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
     let stop_worker = Arc::clone(&stop);
 
     let join = std::thread::Builder::new()

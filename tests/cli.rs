@@ -1358,6 +1358,8 @@ fn serve_gpu_default_is_feature_aware_and_explicit_cpu_always_wins() {
     let default_layers = if cfg!(any(
         feature = "metal",
         feature = "cuda",
+        feature = "vulkan",
+        feature = "rocm",
         all(target_os = "macos", target_arch = "aarch64")
     )) {
         999
