@@ -27,6 +27,8 @@ powershell -File install/install.ps1 --update
 powershell -File install/install.ps1 --vulkan --jobs 2
 ```
 
+Run `install/install.ps1` from a complete checkout rather than piping the wrapper into PowerShell; it loads `source_install.py` beside itself. The wrapper accepts a working Python 3.9+ via `py -3`, `python`, or `python3`.
+
 Run `lma s` and open **http://127.0.0.1:8080/** for the browser UI, or use `lma c NAME` for terminal chat. For a release binary rather than a source build, see [release updates](../docs/updating.md).
 
 `--jobs N` accepts 1–64 and defaults to 2. macOS defaults to Metal; Linux and Windows default to CPU unless an explicit backend or a saved source-update backend selects a GPU. Choose only one of `--cpu`, `--cuda`, `--vulkan`, or `--backend cpu|metal|cuda|vulkan`. On Apple Silicon, `--cpu` omits explicit GPU features but llama.cpp may still include Metal. Use `lma s -g cpu` to disable offload. Missing toolchains fail instead of switching backends.
@@ -139,10 +141,10 @@ this is not a sandbox or a signed-release verification system.
 
 The installer builds `lma` in release mode with locked dependencies, using `SOURCE/target` as a shared build cache. It enables `vision,image-gen,speech` and the selected explicit GPU feature, if any. There is no frontend build or webview dependency. Build failures do not replace the installed executable.
 
-| OS | User-local executable |
-| --- | --- |
-| macOS, Linux, FreeBSD | `~/.local/bin/lma` |
-| Windows | `%LOCALAPPDATA%/lma/bin/lma.exe` |
+| OS                    | User-local executable            |
+| --------------------- | -------------------------------- |
+| macOS, Linux, FreeBSD | `~/.local/bin/lma`               |
+| Windows               | `%LOCALAPPDATA%/lma/bin/lma.exe` |
 
 Add the printed bin directory to PATH yourself if needed. Source registration lives at `~/.lma/source-install.json` by default, and preserves backend and job settings for subsequent updates. `--config-dir` selects an alternate registration directory. Legacy registrations do not require you to install or build a native app.
 

@@ -31,9 +31,22 @@ jobs:
       # Fixtures execute POSIX fake tools; Windows replacement is simulated here,
       # not tested by installing or updating a running Windows application.
       - uses: actions/setup-python@v5
-        if: runner.os != 'Windows'
         with:
           python-version: "3.12"
+      - name: Smoke-test installer through Windows PowerShell
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $config = Join-Path $env:RUNNER_TEMP 'lma installer state with spaces'
+          $output = & powershell.exe -NoProfile -File install/install.ps1 --dry-run --cpu --jobs 2 --config-dir $config
+          if ($LASTEXITCODE -ne 0 -or ($output -join "`n") -notmatch [regex]::Escape($config)) {
+            throw "Installer did not forward arguments correctly: $output"
+          }
+          if (Test-Path -LiteralPath $config) { throw 'Dry run wrote installer state' }
+          & powershell.exe -NoProfile -File install/install.ps1 --jobs not-a-number
+          if ($LASTEXITCODE -ne 2) { throw "Expected argparse exit 2, got $LASTEXITCODE" }
+          exit 0
       - name: Test isolated source installer
         if: runner.os != 'Windows'
         run: python3 -B -m unittest discover -s install -p 'test_*.py' -v
