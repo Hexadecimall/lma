@@ -29,7 +29,9 @@ mod enabled {
     use std::path::{Path, PathBuf};
     use std::time::Instant;
 
-    use candle_core::{DType, Device, Module, Shape, Storage, Tensor};
+    use candle_core::{
+        CpuStorage, CustomOp2, DType, Device, Layout, Module, Shape, Storage, Tensor,
+    };
     use candle_nn::{Init, VarBuilder, var_builder::SimpleBackend};
     use candle_transformers::models::stable_diffusion::{
         self, StableDiffusionConfig,
@@ -628,6 +630,85 @@ mod enabled {
         }
     }
 
+    // For SD1.5's fixed epsilon/DDIM/eta=0 schedule, fuse the CPU step into
+    // one walk over the latent buffers, preserving Candle's f32 operation order.
+    struct CpuDdimStep {
+        noise: f32,
+        reciprocal_alpha: f32,
+        previous_alpha: f32,
+        direction: f32,
+    }
+
+    impl CpuDdimStep {
+        fn schedule(steps: usize, timesteps: &[usize]) -> candle_core::Result<Vec<Self>> {
+            let config = stable_diffusion::ddim::DDIMSchedulerConfig::default();
+            let betas = stable_diffusion::utils::linspace(
+                config.beta_start.sqrt(),
+                config.beta_end.sqrt(),
+                config.train_timesteps,
+            )?
+            .sqr()?
+            .to_vec1::<f64>()?;
+            let mut cumulative = 1.0;
+            let alphas: Vec<_> = betas
+                .into_iter()
+                .map(|beta| {
+                    cumulative *= 1.0 - beta;
+                    cumulative
+                })
+                .collect();
+            let ratio = config.train_timesteps / steps;
+            Ok(timesteps
+                .iter()
+                .map(|&t| {
+                    let alpha = alphas[t];
+                    let previous = alphas[t.saturating_sub(ratio)];
+                    Self {
+                        noise: (1.0 - alpha).sqrt() as f32,
+                        reciprocal_alpha: (1.0 / alpha.sqrt()) as f32,
+                        previous_alpha: previous.sqrt() as f32,
+                        direction: (1.0 - previous).sqrt() as f32,
+                    }
+                })
+                .collect())
+        }
+    }
+
+    impl CustomOp2 for CpuDdimStep {
+        fn name(&self) -> &'static str {
+            "lma-cpu-ddim"
+        }
+
+        fn cpu_fwd(
+            &self,
+            sample: &CpuStorage,
+            sl: &Layout,
+            noise: &CpuStorage,
+            nl: &Layout,
+        ) -> candle_core::Result<(CpuStorage, Shape)> {
+            let (Some((ss, se)), Some((ns, ne))) =
+                (sl.contiguous_offsets(), nl.contiguous_offsets())
+            else {
+                candle_core::bail!("DDIM fast path requires contiguous latents");
+            };
+            if sl.shape() != nl.shape() {
+                candle_core::bail!("DDIM shape mismatch");
+            }
+            let sample = &sample.as_slice::<f32>()?[ss..se];
+            let noise = &noise.as_slice::<f32>()?[ns..ne];
+            let pixels = sample
+                .iter()
+                .zip(noise)
+                .map(|(&x, &e)| {
+                    let original = (x - (e * self.noise + 0.0)) * self.reciprocal_alpha + 0.0;
+                    let direction = e * self.direction + 0.0;
+                    (original * self.previous_alpha + 0.0) + direction
+                })
+                .collect();
+            Ok((CpuStorage::F32(pixels), sl.shape().clone()))
+        }
+    }
+
     fn generate(
         c: &ImageConfig,
         root: &Path,
@@ -691,6 +772,11 @@ mod enabled {
         )?;
         finish("UNet load")?;
         let timesteps = scheduler.timesteps().to_vec();
+        let cpu_steps = if device.is_cpu() && dtype == DType::F32 {
+            Some(CpuDdimStep::schedule(c.steps, &timesteps)?)
+        } else {
+            None
+        };
         let interval = c.steps.div_ceil(20);
         let start = Instant::now();
         for (index, &timestep) in timesteps.iter().enumerate() {
@@ -708,7 +794,12 @@ mod enabled {
             } else {
                 prediction
             };
-            latents = scheduler.step(&prediction, timestep, &latents)?;
+            latents = match &cpu_steps {
+                Some(steps) if prediction.is_contiguous() && latents.is_contiguous() => {
+                    latents.apply_op2_no_bwd(&prediction, &steps[index])?
+                }
+                _ => scheduler.step(&prediction, timestep, &latents)?,
+            };
             if index == 0 || (index + 1) % interval == 0 || index + 1 == timesteps.len() {
                 eprintln!(
                     "image-gen: step {}/{} ({:.1}s elapsed)",
@@ -1041,6 +1132,66 @@ mod enabled {
                 assert!(error.contains("actual local weights"));
                 assert!(error.contains("synthetic.safetensors"));
             }
+        }
+
+        #[test]
+        fn fused_cpu_ddim_matches_candle_bit_for_bit() -> candle_core::Result<()> {
+            let sample = Tensor::from_vec(initial_noise(11, 8192), (2, 4096), &Device::Cpu)?
+                .narrow(0, 1, 1)?;
+            let noise = Tensor::from_vec(initial_noise(15, 4096), (1, 4096), &Device::Cpu)?;
+            for steps in [1, 2, 20, 37, 150] {
+                let mut scheduler =
+                    StableDiffusionConfig::v1_5(None, Some(64), Some(64)).build_scheduler(steps)?;
+                let times = scheduler.timesteps().to_vec();
+                let fast = CpuDdimStep::schedule(steps, &times)?;
+                let mut reference = sample.clone();
+                let mut actual = sample.clone();
+                for (&t, op) in times.iter().zip(&fast) {
+                    reference = scheduler.step(&noise, t, &reference)?;
+                    actual = actual.apply_op2_no_bwd(&noise, op)?;
+                    assert_eq!(
+                        reference
+                            .flatten_all()?
+                            .to_vec1::<f32>()?
+                            .into_iter()
+                            .map(f32::to_bits)
+                            .collect::<Vec<_>>(),
+                        actual
+                            .flatten_all()?
+                            .to_vec1::<f32>()?
+                            .into_iter()
+                            .map(f32::to_bits)
+                            .collect::<Vec<_>>(),
+                        "{steps} steps, timestep {t}"
+                    );
+                }
+            }
+            Ok(())
+        }
+
+        #[test]
+        #[ignore = "manual CPU microbenchmark; no weights required"]
+        fn benchmark_cpu_ddim() -> candle_core::Result<()> {
+            let mut scheduler =
+                StableDiffusionConfig::v1_5(None, Some(512), Some(512)).build_scheduler(20)?;
+            let times = scheduler.timesteps().to_vec();
+            let op = &CpuDdimStep::schedule(20, &times)?[0];
+            let sample =
+                Tensor::from_vec(initial_noise(11, 4 * 64 * 64), (1, 4, 64, 64), &Device::Cpu)?;
+            let noise =
+                Tensor::from_vec(initial_noise(15, 4 * 64 * 64), sample.shape(), &Device::Cpu)?;
+            for fast in [false, true] {
+                let start = Instant::now();
+                for _ in 0..4000 {
+                    std::hint::black_box(if fast {
+                        sample.apply_op2_no_bwd(&noise, op)?
+                    } else {
+                        scheduler.step(&noise, times[0], &sample)?
+                    });
+                }
+                eprintln!("fast={fast}: {:?} per DDIM step", start.elapsed() / 4000);
+            }
+            Ok(())
         }
 
         #[test]
