@@ -1438,7 +1438,8 @@ fn gpu_request_reports_runtime_availability_without_silent_fallback() {
     if error.contains("GPU offload available=false") {
         for expected in [
             "GPU layers requested (1) but no GPU backend is available",
-            "--features metal",
+            "metal (macOS)",
+            "vulkan (Linux/Windows)",
             "-g cpu",
         ] {
             assert!(error.contains(expected), "missing {expected}: {error}");
