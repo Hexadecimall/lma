@@ -47,6 +47,23 @@ jobs:
           & powershell.exe -NoProfile -File install/install.ps1 --jobs not-a-number
           if ($LASTEXITCODE -ne 2) { throw "Expected argparse exit 2, got $LASTEXITCODE" }
           exit 0
+      - name: Smoke-test buffered installer pipeline
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $wrapper = Get-Content -LiteralPath install/install.ps1
+          $fixture = Join-Path $env:RUNNER_TEMP 'lma pipeline fixture'
+          New-Item -ItemType Directory -Path (Join-Path $fixture 'install') -Force | Out-Null
+          Set-Content -LiteralPath (Join-Path $fixture 'install/source_install.py') -Value "print('pipeline-installer-ok')" -Encoding ASCII
+          Push-Location $fixture
+          try {
+            $output = $wrapper | Out-String | Invoke-Expression
+            if ($LASTEXITCODE -ne 0 -or $output -notcontains 'pipeline-installer-ok') {
+              throw "Buffered pipeline did not execute the local fixture: $output"
+            }
+          } finally {
+            Pop-Location
+          }
       - name: Test isolated source installer
         if: runner.os != 'Windows'
         run: python3 -B -m unittest discover -s install -p 'test_*.py' -v

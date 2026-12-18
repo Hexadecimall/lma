@@ -27,7 +27,7 @@ powershell -File install/install.ps1 --update
 powershell -File install/install.ps1 --vulkan --jobs 2
 ```
 
-Run `install/install.ps1` from a complete checkout rather than piping the wrapper into PowerShell; it loads `source_install.py` beside itself. The wrapper accepts a working Python 3.9+ via `py -3`, `python`, or `python3`.
+The wrapper accepts a working Python 3.9+ via `py -3`, `python`, or `python3`. To run the default install from the root of an existing checkout with `ghx raw`, use `ghx raw Hexadecimall/lma/install/install.ps1 --ref master | Out-String | iex`. `Out-String` gives PowerShell the whole script at once; a bare `| iex` evaluates one line at a time and breaks multiline blocks. This immediately executes remote code, so use only a ref you trust. Use `-File` for installer flags such as `--cuda` and `--dry-run`.
 
 Run `lma s` and open **http://127.0.0.1:8080/** for the browser UI, or use `lma c NAME` for terminal chat. For a release binary rather than a source build, see [release updates](../docs/updating.md).
 

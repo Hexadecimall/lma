@@ -3,7 +3,12 @@ $ErrorActionPreference = 'Stop'
 # Report the Python installer's own exit status, even if the caller opted into
 # treating failed native commands as PowerShell errors (PowerShell 7.3+).
 $PSNativeCommandUseErrorActionPreference = $false
-$installer = Join-Path $PSScriptRoot 'source_install.py'
+$installer = if ($PSScriptRoot) {
+    Join-Path $PSScriptRoot 'source_install.py'
+} else {
+    # Invoke-Expression has no script directory. Require the checkout root.
+    Join-Path (Get-Location).Path 'install/source_install.py'
+}
 if (-not (Test-Path -LiteralPath $installer -PathType Leaf)) {
     throw "Installer support file not found: $installer. Run this wrapper from a complete lma checkout."
 }
@@ -21,7 +26,8 @@ foreach ($name in @('py.exe', 'python.exe', 'python3.exe')) {
             continue
         }
         & $candidate.Source @prefix $installer @args
-        exit $LASTEXITCODE
+        if ($PSScriptRoot) { exit $LASTEXITCODE }
+        return
     }
 }
 throw 'No working Python 3.9+ interpreter found (tried py -3, python, and python3). Install Python or repair PATH, then rerun this installer.'
