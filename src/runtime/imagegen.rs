@@ -29,9 +29,9 @@ mod enabled {
     use std::path::{Path, PathBuf};
     use std::time::Instant;
 
-    use candle_core::{DType, Device, IndexOp, Module, Tensor};
+    use candle_core::{DType, Device, Module, Storage, Tensor};
     use candle_transformers::models::stable_diffusion::{self, StableDiffusionConfig};
-    use image::{DynamicImage, ImageFormat, RgbImage};
+    use image::{ImageFormat, RgbImage};
     use rand::SeedableRng;
     use rand_chacha::ChaCha20Rng;
     use rand_distr::{Distribution, StandardNormal};
@@ -55,6 +55,9 @@ mod enabled {
     ];
 
     pub(super) fn run(config: ImageConfig) -> Result<(), String> {
+        let started = (std::env::var_os("LMA_IMAGE_TIMINGS").as_deref()
+            == Some(std::ffi::OsStr::new("1")))
+        .then(Instant::now);
         validate_settings(&config)?;
         let (root, tokenizer_path, inputs) = assets(&config)?;
         validate_architecture(&root)?;
@@ -63,6 +66,7 @@ mod enabled {
         let tokenizer = load_tokenizer(&tokenizer_path)?;
         let prompt = encode_prompt(&tokenizer, &config.prompt, "prompt")?;
         let negative = encode_prompt(&tokenizer, &config.negative_prompt, "negative prompt")?;
+        drop(tokenizer);
         let device = select_device(&config.device)?;
         // CPU kernels require f32. Half-precision UNet weights/activations keep
         // the ordinary GPU path practical; CLIP and VAE remain f32 for stability.
@@ -76,18 +80,45 @@ mod enabled {
             config.width, config.height, config.steps, config.seed
         );
         eprintln!("image-gen: local weights must remain unchanged while generation is running");
-        let result = generate(&config, &root, &prompt, &negative, &device, dtype)
-            .map_err(|e| format!("SD1.5 inference failed: {e}"));
+        if let Some(start) = started {
+            eprintln!("image-gen: setup {:?}", start.elapsed());
+        }
+        let result = generate(
+            &config,
+            &root,
+            &prompt,
+            &negative,
+            &device,
+            dtype,
+            started.is_some(),
+        )
+        .map_err(|e| format!("SD1.5 inference failed: {e}"));
         let was_cpu = device.is_cpu();
         // GPU variants own allocations; a CPU-only Candle Device has no Drop.
         // Release the accelerator before a CPU retry in builds that include it.
         #[allow(clippy::drop_non_drop)]
         drop(device);
         let image = retry_on_cpu(&config.device, was_cpu, result, || {
-            generate(&config, &root, &prompt, &negative, &Device::Cpu, DType::F32)
-                .map_err(|e| format!("SD1.5 CPU inference failed: {e}"))
+            generate(
+                &config,
+                &root,
+                &prompt,
+                &negative,
+                &Device::Cpu,
+                DType::F32,
+                started.is_some(),
+            )
+            .map_err(|e| format!("SD1.5 CPU inference failed: {e}"))
         })?;
+        let save_start = started.map(|_| Instant::now());
         save_png(&image, &output)?;
+        if let (Some(start), Some(save)) = (started, save_start) {
+            eprintln!(
+                "image-gen: PNG write {:?}; total {:?}",
+                save.elapsed(),
+                start.elapsed()
+            );
+        }
         eprintln!("image-gen: saved {}", output.display());
         Ok(())
     }
@@ -526,6 +557,11 @@ mod enabled {
             .collect()
     }
 
+    fn needs_guidance(scale: f64, prompt: &[u32], negative: &[u32]) -> bool {
+        // Equal CLIP inputs make the conditional minus unconditional term zero.
+        scale > 1.0 && prompt != negative
+    }
+
     fn generate(
         c: &ImageConfig,
         root: &Path,
@@ -533,13 +569,24 @@ mod enabled {
         negative: &[u32],
         device: &Device,
         dtype: DType,
+        timings: bool,
     ) -> candle_core::Result<RgbImage> {
+        let mut phase_start = Instant::now();
+        let mut finish = |name: &str| -> candle_core::Result<()> {
+            if timings {
+                // GPU dispatch is asynchronous. Fence only at measured phase boundaries.
+                device.synchronize()?;
+                eprintln!("image-gen: {name} {:?}", phase_start.elapsed());
+                phase_start = Instant::now();
+            }
+            Ok(())
+        };
         let sd = StableDiffusionConfig::v1_5(
             c.attention_slicing,
             Some(c.height as usize),
             Some(c.width as usize),
         );
-        let guided = c.guidance > 1.0;
+        let guided = needs_guidance(c.guidance, prompt, negative);
         let mut scheduler = sd.build_scheduler(c.steps)?; // DDIM defaults to eta=0.
         eprintln!("image-gen: encoding prompt with CLIP");
         let embeddings = {
@@ -567,6 +614,7 @@ mod enabled {
         let mut latents = (Tensor::from_vec(noise, (1, 4, height, width), device)?
             * scheduler.init_noise_sigma())?
         .to_dtype(dtype)?;
+        finish("CLIP and latent initialization")?;
         eprintln!("image-gen: loading UNet");
         let unet = sd.build_unet(
             root.join("unet/diffusion_pytorch_model.safetensors"),
@@ -575,6 +623,7 @@ mod enabled {
             false,
             dtype,
         )?;
+        finish("UNet load")?;
         let timesteps = scheduler.timesteps().to_vec();
         let interval = c.steps.div_ceil(20);
         let start = Instant::now();
@@ -603,6 +652,7 @@ mod enabled {
                 );
             }
         }
+        finish("denoising")?;
         drop(unet);
         drop(embeddings);
         eprintln!("image-gen: decoding RGB image with VAE");
@@ -611,28 +661,45 @@ mod enabled {
             device,
             DType::F32,
         )?;
+        finish("UNet release and VAE load")?;
         let decoded = vae.decode(&(latents.to_dtype(DType::F32)? / 0.18215)?)?;
-        decoded_to_rgb(&decoded, c.width, c.height)
+        finish("VAE decode")?;
+        let image = decoded_to_rgb(&decoded, c.width, c.height)?;
+        finish("RGB readback")?;
+        Ok(image)
     }
 
     fn decoded_to_rgb(decoded: &Tensor, width: u32, height: u32) -> candle_core::Result<RgbImage> {
         if decoded.dims() != [1, 3, height as usize, width as usize] {
             candle_core::bail!("unexpected decoded image dimensions: {:?}", decoded.dims());
         }
-        let pixels = decoded
-            .i(0)?
-            .permute((1, 2, 0))?
+        // Read planar CHW directly. Permuting before flattening would allocate a
+        // second full float image, then to_vec1 would copy that allocation again.
+        let cpu = decoded
             .to_dtype(DType::F32)?
             .to_device(&Device::Cpu)?
-            .flatten_all()?
-            .to_vec1::<f32>()?;
-        if pixels.iter().any(|v| !v.is_finite()) {
-            candle_core::bail!("VAE produced non-finite pixels; refusing to save a corrupt image");
+            .contiguous()?;
+        let (storage, layout) = cpu.storage_and_layout();
+        let Storage::Cpu(storage) = &*storage else {
+            candle_core::bail!("expected CPU storage after image readback");
+        };
+        let (start, end) = layout.contiguous_offsets().expect("contiguous readback");
+        let pixels = &storage.as_slice::<f32>()?[start..end];
+        let count = pixels.len() / 3;
+        let (red, rest) = pixels.split_at(count);
+        let (green, blue) = rest.split_at(count);
+        let mut bytes = Vec::with_capacity(pixels.len());
+        for i in 0..count {
+            let rgb = [red[i], green[i], blue[i]];
+            if !rgb.iter().all(|v| v.is_finite()) {
+                candle_core::bail!(
+                    "VAE produced non-finite pixels; refusing to save a corrupt image"
+                );
+            }
+            bytes.extend_from_slice(
+                &rgb.map(|v| ((v * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8),
+            );
         }
-        let bytes = pixels
-            .into_iter()
-            .map(|v| ((v * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8)
-            .collect();
         RgbImage::from_raw(width, height, bytes)
             .ok_or_else(|| candle_core::Error::Msg("invalid RGB image buffer".into()))
     }
@@ -692,7 +759,7 @@ mod enabled {
             .suffix(".png")
             .tempfile_in(parent)
             .map_err(|e| format!("cannot create temporary PNG in {}: {e}", parent.display()))?;
-        DynamicImage::ImageRgb8(image.clone())
+        image
             .write_to(temporary.as_file_mut(), ImageFormat::Png)
             .map_err(|e| format!("PNG encoding failed: {e}"))?;
         temporary
@@ -1224,6 +1291,72 @@ mod enabled {
             assert_eq!(a, initial_noise(42, 100));
             assert_ne!(a, initial_noise(43, 100));
             assert!(a.iter().all(|v| v.is_finite()));
+        }
+
+        #[test]
+        fn guidance_skips_only_redundant_branches() {
+            let prompt = pad_tokens(&[1, 2], "prompt").unwrap();
+            let other = pad_tokens(&[], "negative").unwrap();
+            assert!(!needs_guidance(1., &prompt, &other));
+            assert!(!needs_guidance(7.5, &prompt, &prompt.clone()));
+            assert!(needs_guidance(7.5, &prompt, &other));
+        }
+
+        fn reference_rgb(decoded: &Tensor) -> candle_core::Result<Vec<u8>> {
+            use candle_core::IndexOp;
+            let pixels = decoded
+                .i(0)?
+                .permute((1, 2, 0))?
+                .to_dtype(DType::F32)?
+                .to_device(&Device::Cpu)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            if pixels.iter().any(|v| !v.is_finite()) {
+                candle_core::bail!(
+                    "VAE produced non-finite pixels; refusing to save a corrupt image"
+                );
+            }
+            let bytes = pixels
+                .into_iter()
+                .map(|v| ((v * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8)
+                .collect();
+            Ok(bytes)
+        }
+
+        #[test]
+        fn rgb_matches_reference_for_offset_and_strided_views() {
+            let values = initial_noise(17, 2 * 3 * 16 * 24);
+            let batch = Tensor::from_vec(values, (2, 3, 16, 24), &Device::Cpu).unwrap();
+            let view = batch.narrow(0, 1, 1).unwrap();
+            for tensor in [view.clone(), view.transpose(2, 3).unwrap()] {
+                let (_, _, height, width) = tensor.dims4().unwrap();
+                let image = decoded_to_rgb(&tensor, width as u32, height as u32).unwrap();
+                assert_eq!(image.into_raw(), reference_rgb(&tensor).unwrap());
+            }
+        }
+
+        #[test]
+        #[ignore = "manual CPU microbenchmark; no weights required"]
+        fn benchmark_rgb_readback() {
+            let decoded = Tensor::from_vec(
+                initial_noise(17, 3 * 512 * 512),
+                (1, 3, 512, 512),
+                &Device::Cpu,
+            )
+            .unwrap();
+            let reference = || reference_rgb(&decoded).unwrap();
+            let direct = || decoded_to_rgb(&decoded, 512, 512).unwrap().into_raw();
+            assert_eq!(reference(), direct());
+            for (label, convert) in [
+                ("reference", &reference as &dyn Fn() -> Vec<u8>),
+                ("direct", &direct),
+            ] {
+                let start = Instant::now();
+                for _ in 0..30 {
+                    std::hint::black_box(convert());
+                }
+                eprintln!("{label}: {:?} per 512x512 frame", start.elapsed() / 30);
+            }
         }
 
         #[test]
