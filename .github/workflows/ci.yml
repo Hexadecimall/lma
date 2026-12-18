@@ -58,11 +58,23 @@ jobs:
           if (@($wrapper).Count -ne 1) { throw 'The bootstrap must fit on one line for iex' }
           Copy-Item -LiteralPath install/source_install.ps1 -Destination (Join-Path $fixture 'install/source_install.ps1')
           Set-Content -LiteralPath (Join-Path $fixture 'install/source_install.py') -Value "print('pipeline-installer-ok')" -Encoding ASCII
+          Copy-Item install/source_install.py -Destination (Join-Path $fixture 'install/real_installer.py')
+          Copy-Item Cargo.toml,Cargo.lock -Destination $fixture
           Push-Location $env:RUNNER_TEMP
           try {
             $output = $wrapper | Invoke-Expression
             if ($LASTEXITCODE -ne 0 -or $output -notcontains 'pipeline-installer-ok') {
               throw "Installer pipeline did not execute the local fixture: $output"
+            }
+            Set-Content -LiteralPath (Join-Path $fixture 'install/source_install.py') -Encoding ASCII -Value "import sys, real_installer; real_installer.main(sys.argv[1:] + ['--dry-run'])"
+            $env:LMA_BACKEND = 'cuda'
+            $output = $wrapper | Invoke-Expression
+            if (-not ($output -match 'Backend: cuda')) { throw 'CUDA not selected' }
+            if (-not ($output -match 'vision,image-gen,speech,cuda')) { throw "Missing CUDA feature: $output" }
+            $env:LMA_BACKEND = 'cpu'
+            $output = $wrapper | ForEach-Object { & ([scriptblock]::Create($_)) --cuda --jobs 3 }
+            if (-not ($output -match 'Backend: cuda; jobs: 3') -or -not ($output -match 'vision,image-gen,speech,cuda')) {
+              throw "CUDA arguments lost: $output"
             }
           } finally {
             Pop-Location

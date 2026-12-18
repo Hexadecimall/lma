@@ -33,7 +33,19 @@ The wrapper accepts a working Python 3.9+ via `py -3`, `python`, or `python3`. F
 ghx raw Hexadecimall/lma/install/install.ps1 | iex
 ```
 
-This executes the default branch's installer immediately. It reuses or clones `%USERPROFILE%\.lma\source` regardless of the working directory. It will not overwrite an existing checkout. `ghx`, Python and the native build prerequisites must already be installed. Use `-File` from the checkout for flags such as `--cuda`, `--vulkan`, and `--dry-run`.
+This executes the default branch's installer immediately. It reuses or clones `%USERPROFILE%\.lma\source` regardless of the working directory. It will not overwrite an existing checkout. `ghx`, Python and the native build prerequisites must already be installed. For a CUDA source build from any directory:
+
+```powershell
+$env:LMA_BACKEND = 'cuda'; ghx raw Hexadecimall/lma/install/install.ps1 | iex
+```
+
+The piped bootstrap accepts `cuda`, `vulkan`, or `cpu`. Clear the session override with `Remove-Item Env:LMA_BACKEND`. Explicit flags override it. To preview the selected backend and Cargo features without building, use:
+
+```powershell
+ghx raw Hexadecimall/lma/install/install.ps1 | ForEach-Object { & ([scriptblock]::Create($_)) --cuda --dry-run }
+```
+
+Expect `Backend: cuda` and `vision,image-gen,speech,cuda`. The actual build requires `nvcc` on PATH. A failed build leaves any previously installed CPU executable in place.
 
 Run `lma s` and open **http://127.0.0.1:8080/** for the browser UI, or use `lma c NAME` for terminal chat. For a release binary rather than a source build, see [release updates](../docs/updating.md).
 
