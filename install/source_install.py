@@ -26,6 +26,9 @@ def run(argv, cwd, capture=False):
         [str(a) for a in argv],
         cwd=cwd,
         env=env,
+        # A noninteractive Windows build must not hand its input to nested
+        # cmd.exe/MSBuild batch steps, which can otherwise wait on a prompt.
+        stdin=subprocess.DEVNULL if os.name == "nt" and argv[0] == "cargo" else None,
         stdout=subprocess.PIPE if capture else None,
         stderr=subprocess.PIPE if capture else None,
     )
@@ -850,6 +853,9 @@ if __name__ == "__main__":
                 "Python 3.9+ is required; install a supported Python explicitly"
             )
         main()
+    except KeyboardInterrupt:
+        print("Install interrupted.", file=sys.stderr)
+        sys.exit(130)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         print(f"Install failed: {error}", file=sys.stderr)
         sys.exit(1)

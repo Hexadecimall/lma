@@ -168,6 +168,8 @@ Add the printed bin directory to PATH yourself if needed. Source registration li
 
 Source updates use `ghx pull origin` on the registered clean checkout. A successful pull is not undone if a later build fails; fix the build and rerun using the same cache. Registration is published after the install. If an installer was interrupted, verify no install/build is active before removing `target/.source-install-lock`. Avoid concurrent manual builds in that cache.
 
+On Windows, run the installer directly from PowerShell, not through a `.bat` or `.cmd` wrapper. If you interrupt an outer batch wrapper with Ctrl+C, `cmd.exe` can still display `Terminate batch job (Y/N)?` independently of the installer.
+
 On Windows, stop the CLI before replacing its executable. If replacement is refused and the installer stages the update, close the affected executable and run `powershell -File install/install.ps1 --apply-staged`. This retries publication without pulling or rebuilding. Restart the server manually when ready.
 
 `--dry-run` does not build, publish, or pull. In update mode it checks the checkout and origin and prints the intended steps; it does not validate every toolchain prerequisite.

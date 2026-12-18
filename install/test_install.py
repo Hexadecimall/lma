@@ -157,6 +157,32 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(self.commands(), [])
         self.assertIn("--locked --release --jobs 3", self.output.getvalue())
 
+    def test_windows_cargo_does_not_inherit_interactive_stdin(self):
+        with (
+            patch.object(installer.os, "name", "nt"),
+            patch.object(installer.subprocess, "run") as run,
+        ):
+            run.return_value = installer.subprocess.CompletedProcess([], 0)
+            installer.run(["cargo", "build"], self.source)
+            self.assertEqual(
+                run.call_args.kwargs["stdin"], installer.subprocess.DEVNULL
+            )
+            installer.run(["ghx", "status"], self.source, capture=True)
+            self.assertIsNone(run.call_args.kwargs["stdin"])
+
+    def test_interrupted_windows_build_does_not_publish_or_leave_lock(self):
+        self.invoke(system="Windows")
+        registered = self.home / ".lma/source-install.json"
+        original = registered.read_bytes()
+        exe = Path(json.loads(original)["install_locations"]["cli"])
+        binary = exe.read_bytes()
+        with patch.object(installer, "run", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.invoke(system="Windows")
+        self.assertFalse((self.source / "target/.source-install-lock").exists())
+        self.assertEqual(registered.read_bytes(), original)
+        self.assertEqual(exe.read_bytes(), binary)
+
     def test_linux_build_and_registration(self):
         self.invoke()
         config_path = self.home / ".lma/source-install.json"
