@@ -25,6 +25,7 @@ pub(super) fn parse(mut args: Args) -> Result<Action, String> {
         guidance: 7.5,
         device: "auto".into(),
         attention_slicing: None,
+        sequential_guidance: false,
     };
     while let Some(argument) = args.next() {
         let Some(flag) = Flag::parse(&argument) else {
@@ -69,6 +70,7 @@ pub(super) fn parse(mut args: Args) -> Result<Action, String> {
                     .map_err(|_| "guidance must be a number")?
             }
             "--device" => config.device = args.text(&flag)?,
+            "--sequential-guidance" => config.sequential_guidance = true,
             "--attention-slicing" => {
                 config.attention_slicing = Some(
                     usize::try_from(number(&args.text(&flag)?, "attention slicing", false)?)

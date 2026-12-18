@@ -1185,13 +1185,16 @@ OPTIONS
       -s N         DDIM steps, 1..150 (default: 20)
       -sd N          Initial-noise seed (default: 42)
       -g N      CFG scale, 1..20 (default: 7.5)
+      -gs       Run guided UNet passes separately to reduce peak attention
+                memory. May be slower than the default batched path.
+                NSS: --sequential-guidance.
       -de NAME     auto|cpu|metal|cuda (default: auto)
       -a N
                         Unavailable: Candle 0.11 tensor-rank bug. Runtime
                         rejects any value before loading weights, even a valid
                         head-count divisor. -d can still preview config;
-                        omit this flag for generation. Reduce dimensions to
-                        lower memory use instead.
+                        omit this flag for generation. Use -gs or reduce
+                        dimensions to lower memory use.
       -d         Preview config; no local assets/backend required,
                         weights loaded, or files written
   -h            This help (long help flags are NSS-only)

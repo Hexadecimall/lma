@@ -261,6 +261,7 @@ fn short_flags(command: Command) -> &'static [(&'static str, &'static str, bool)
             ("-g", "--guidance", true),
             ("-de", "--device", true),
             ("-a", "--attention-slicing", true),
+            ("-gs", "--sequential-guidance", false),
         ],
         Command::Import => &[
             ("-m", "--model", true),
@@ -364,7 +365,7 @@ mod tests {
             (
                 &[Image],
                 "m:model p:prompt n:negative-prompt o:out t:tokenizer w:width ht:height s:steps sd:seed g:guidance de:device a:attention-slicing",
-                "",
+                "gs:sequential-guidance",
             ),
             (
                 &[Import],

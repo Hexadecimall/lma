@@ -576,6 +576,8 @@ Browser dictation uses the server's speech model: start `lma s -st nemotron` (or
 
 ## Local image generation
 
+If guided generation runs short on memory, try `lma i MODEL_DIR "PROMPT" -gs` (NSS: `lma nss image MODEL_DIR "PROMPT" --sequential-guidance`). This runs conditional and unconditional UNet passes at batch one instead of batching them together. It reduces peak attention and activation memory, not model-weight memory; it can be slower and does not guarantee the image will fit. Guidance `-g 1` already needs only one pass. The default remains batched.
+
 Text-to-image loads VAE decoder and post-quantization weights only; the unused image encoder is not uploaded. Standard SD1.5 VAE files still work.
 
 Set `LMA_IMAGE_TIMINGS=1` to print setup, CLIP/latent initialization, UNet load, denoising, VAE load/decode, RGB readback, PNG write, and total wall time to stderr. In PowerShell, use `$env:LMA_IMAGE_TIMINGS = '1'` before `lma i` and `Remove-Item Env:LMA_IMAGE_TIMINGS` afterward. Timed runs synchronize the device between phases; leave this off for normal generation. Compare runs with identical dimensions, steps, prompts, seed, and device. To measure CPU pixel conversion alone without weights, run `cargo test --locked --no-default-features --features image-gen --lib benchmark_rgb_readback -- --ignored --nocapture`.
@@ -605,7 +607,7 @@ lma i -m models/sd15 -p "a tiny cabin" -n "blurry" \
 lma i models/sd15 "a red fox" -d          # Config only; no asset reads or generation
 ```
 
-The table and long-option discussion below use **`lma nss image`** only. Root `lma i` flags are `-m` model, `-p` prompt, `-n` negative prompt, `-o` output, `-t` tokenizer, `-w` width, `-ht` height, `-s` steps, `-sd` seed, `-g` guidance, `-de` device, and `-a` attention slicing (currently rejected by the backend), plus `-h` / `-d`.
+The table and long-option discussion below use **`lma nss image`** only. Root `lma i` flags are `-m` model, `-p` prompt, `-n` negative prompt, `-o` output, `-t` tokenizer, `-w` width, `-ht` height, `-s` steps, `-sd` seed, `-g` guidance, `-de` device, `-gs` sequential guidance, and `-a` attention slicing (currently rejected by the backend), plus `-h` / `-d`.
 
 | NSS option                         | Meaning / default                                                                             |
 | ---------------------------------- | --------------------------------------------------------------------------------------------- |

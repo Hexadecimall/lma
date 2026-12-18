@@ -758,6 +758,7 @@ fn canonical_root_dry_runs_match_explicit_nss_configuration_for_every_family() {
                 "-g=1",
                 "-de=cpu",
                 "-a=8",
+                "-gs",
             ],
             &[
                 "image",
@@ -773,6 +774,7 @@ fn canonical_root_dry_runs_match_explicit_nss_configuration_for_every_family() {
                 "--guidance=1",
                 "--device=cpu",
                 "--attention-slicing=8",
+                "--sequential-guidance",
             ],
             "image",
         ),
@@ -958,7 +960,7 @@ fn root_rejects_all_long_flags_and_legacy_option_aliases_even_after_help() {
         ),
         (
             "i",
-            "--model --model-dir --prompt --negative-prompt --out --output --tokenizer --width --height --steps --seed --guidance --device --attention-slicing",
+            "--model --model-dir --prompt --negative-prompt --out --output --tokenizer --width --height --steps --seed --guidance --device --attention-slicing --sequential-guidance",
         ),
         (
             "it",

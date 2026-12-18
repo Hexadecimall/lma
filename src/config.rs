@@ -438,6 +438,8 @@ pub struct ImageConfig {
     pub guidance: f64,
     pub device: String,
     pub attention_slicing: Option<usize>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub sequential_guidance: bool,
 }
 
 pub const QUANT_TYPES: &[&str] = &[

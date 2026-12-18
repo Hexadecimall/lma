@@ -158,7 +158,7 @@ mod enabled {
             // then calls reshape_batch_dim_to_heads, which requires rank 3.
             // Even exact divisors fail; do not load gigabytes before reporting it.
             return Err(
-                "attention slicing is unavailable with Candle 0.11 (upstream tensor-rank bug); omit -a and reduce image dimensions to lower memory use"
+                "attention slicing is unavailable with Candle 0.11 (upstream tensor-rank bug); omit -a; use -gs or reduce image dimensions to lower memory use"
                     .into(),
             );
         }
@@ -709,6 +709,71 @@ mod enabled {
         }
     }
 
+    enum Guidance {
+        Unguided,
+        Batched(f64),
+        Sequential {
+            negative: Tensor,
+            positive: Tensor,
+            scale: f64,
+        },
+    }
+
+    impl Guidance {
+        fn new(
+            guided: bool,
+            sequential: bool,
+            scale: f64,
+            embeddings: &Tensor,
+        ) -> candle_core::Result<Self> {
+            if !guided {
+                return Ok(Self::Unguided);
+            }
+            if sequential {
+                Ok(Self::Sequential {
+                    negative: embeddings.narrow(0, 0, 1)?,
+                    positive: embeddings.narrow(0, 1, 1)?,
+                    scale,
+                })
+            } else {
+                Ok(Self::Batched(scale))
+            }
+        }
+
+        fn predict(
+            &self,
+            latents: &Tensor,
+            embeddings: &Tensor,
+            mut forward: impl FnMut(&Tensor, &Tensor) -> candle_core::Result<Tensor>,
+        ) -> candle_core::Result<Tensor> {
+            let (unconditional, conditional, scale) = match self {
+                Self::Unguided => return forward(latents, embeddings),
+                Self::Batched(scale) => {
+                    let input = Tensor::cat(&[latents, latents], 0)?;
+                    let prediction = forward(&input, embeddings)?;
+                    (
+                        prediction.narrow(0, 0, 1)?,
+                        prediction.narrow(0, 1, 1)?,
+                        *scale,
+                    )
+                }
+                Self::Sequential {
+                    negative,
+                    positive,
+                    scale,
+                } => {
+                    // The first forward drops its intermediates before the second.
+                    (
+                        forward(latents, negative)?,
+                        forward(latents, positive)?,
+                        *scale,
+                    )
+                }
+            };
+            &unconditional + ((conditional - &unconditional)? * scale)?
+        }
+    }
+
     fn generate(
         c: &ImageConfig,
         root: &Path,
@@ -734,6 +799,9 @@ mod enabled {
             Some(c.width as usize),
         );
         let guided = needs_guidance(c.guidance, prompt, negative);
+        if guided && c.sequential_guidance {
+            eprintln!("image-gen: sequential guidance (one UNet sample per pass)");
+        }
         let mut scheduler = sd.build_scheduler(c.steps)?; // DDIM defaults to eta=0.
         eprintln!("image-gen: encoding prompt with CLIP");
         let embeddings = {
@@ -753,6 +821,7 @@ mod enabled {
             let tokens = Tensor::from_vec(tokens, (if guided { 2 } else { 1 }, CONTEXT), device)?;
             clip.forward(&tokens)?.to_dtype(dtype)?
         }; // Release CLIP weights before loading UNet.
+        let guidance = Guidance::new(guided, c.sequential_guidance, c.guidance, &embeddings)?;
         let height = c.height as usize / 8;
         let width = c.width as usize / 8;
         // Explicit CPU RNG works even where Device::set_seed is unsupported.
@@ -780,20 +849,10 @@ mod enabled {
         let interval = c.steps.div_ceil(20);
         let start = Instant::now();
         for (index, &timestep) in timesteps.iter().enumerate() {
-            let input = if guided {
-                Tensor::cat(&[&latents, &latents], 0)?
-            } else {
-                latents.clone()
-            };
-            let input = scheduler.scale_model_input(input, timestep)?;
-            let prediction = unet.forward(&input, timestep as f64, &embeddings)?;
-            let prediction = if guided {
-                let unconditional = prediction.narrow(0, 0, 1)?;
-                let conditional = prediction.narrow(0, 1, 1)?;
-                (&unconditional + ((conditional - &unconditional)? * c.guidance)?)?
-            } else {
-                prediction
-            };
+            // With SD1.5 DDIM, scale_model_input is the identity.
+            let prediction = guidance.predict(&latents, &embeddings, |input, context| {
+                unet.forward(input, timestep as f64, context)
+            })?;
             latents = match &cpu_steps {
                 Some(steps) if prediction.is_contiguous() && latents.is_contiguous() => {
                     latents.apply_op2_no_bwd(&prediction, &steps[index])?
@@ -811,6 +870,7 @@ mod enabled {
         }
         finish("denoising")?;
         drop(unet);
+        drop(guidance);
         drop(embeddings);
         eprintln!("image-gen: decoding RGB image with VAE");
         // Keep the same SD1.5 decoder configuration as Candle's v1_5 preset.
@@ -969,6 +1029,7 @@ mod enabled {
                 guidance: 7.5,
                 device: "cpu".into(),
                 attention_slicing: None,
+                sequential_guidance: false,
             }
         }
 
@@ -1587,6 +1648,71 @@ mod enabled {
                 )
                 .is_err()
             );
+            Ok(())
+        }
+
+        #[test]
+        fn sequential_guidance_matches_batched_tiny_unet() -> candle_core::Result<()> {
+            check_sequential_guidance(&Device::Cpu)
+        }
+
+        #[cfg(feature = "metal")]
+        #[test]
+        #[ignore = "requires a working Metal device; uses synthetic UNet weights"]
+        fn metal_sequential_guidance_matches_batched_tiny_unet() -> candle_core::Result<()> {
+            check_sequential_guidance(&Device::new_metal(0)?)
+        }
+
+        #[cfg(feature = "cuda")]
+        #[test]
+        #[ignore = "requires a working CUDA device; uses synthetic UNet weights"]
+        fn cuda_sequential_guidance_matches_batched_tiny_unet() -> candle_core::Result<()> {
+            check_sequential_guidance(&Device::new_cuda(0)?)
+        }
+
+        fn check_sequential_guidance(device: &Device) -> candle_core::Result<()> {
+            use stable_diffusion::unet_2d::{
+                BlockConfig, UNet2DConditionModel, UNet2DConditionModelConfig,
+            };
+            let vars = candle_nn::VarMap::new();
+            let unet = UNet2DConditionModel::new(
+                VarBuilder::from_varmap(&vars, DType::F32, device),
+                4,
+                4,
+                false,
+                UNet2DConditionModelConfig {
+                    blocks: vec![BlockConfig {
+                        out_channels: 32,
+                        use_cross_attn: Some(1),
+                        attention_head_dim: 8,
+                    }],
+                    layers_per_block: 1,
+                    cross_attention_dim: 16,
+                    ..Default::default()
+                },
+            )?;
+            let latents = Tensor::from_vec(initial_noise(13, 64), (1, 4, 4, 4), device)?;
+            let embeddings = Tensor::from_vec(initial_noise(15, 96), (2, 3, 16), device)?;
+            let run = |sequential| -> candle_core::Result<_> {
+                let mut batches = Vec::new();
+                let prediction = Guidance::new(true, sequential, 7.5, &embeddings)?.predict(
+                    &latents,
+                    &embeddings,
+                    |input, context| {
+                        assert_eq!(input.dim(0)?, context.dim(0)?);
+                        batches.push(input.dim(0)?);
+                        unet.forward(input, 981., context)
+                    },
+                )?;
+                Ok((prediction.flatten_all()?.to_vec1::<f32>()?, batches))
+            };
+            let (batched, batched_batches) = run(false)?;
+            let (sequential, sequential_batches) = run(true)?;
+            assert_eq!(batched_batches, [2]);
+            assert_eq!(sequential_batches, [1, 1]);
+            for (a, b) in batched.into_iter().zip(sequential) {
+                assert!((a - b).abs() < 1e-3, "batched {a} != sequential {b}");
+            }
             Ok(())
         }
 
