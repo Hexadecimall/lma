@@ -227,6 +227,12 @@ The follow-up gain comes from skipping repeated prefill, not from faster
 decoding or different sampling. These are dense-model loopback measurements,
 not T3 transport timings or evidence of FreeToken or MoE throughput parity.
 
+## Diagnose slow edit predictions
+
+Set `LMA_TEXT_TIMINGS=1` before starting the server (PowerShell: `$env:LMA_TEXT_TIMINGS = '1'`). Use the same model and server options as the slow session. The `[text_timing]` lines report the complete request token count, reused and newly evaluated tokens, prefix cache work, native prefill, output count, and generation time without logging prompt or output contents. `total_ms` measures native generation work, not HTTP admission, model loading, network, or editor debounce. Failed or cancelled requests may not emit a completed phase line.
+
+Check startup logs for the actual device and layer placement. If `cache_ms` dominates, compare with `-ps 0` to disable extra snapshots without disabling active-prefix reuse. A small current file does not bound the number of tokens an editor sends.
+
 ## 0.3.5 Zeta/edit-prediction cancellation path
 
 The previous cancellation cleanup reset all generation KV, even when a complete

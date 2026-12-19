@@ -2,7 +2,7 @@ use std::{
     io::Read,
     num::NonZeroU32,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -2415,6 +2415,7 @@ impl Session<'_> {
         batch_size: usize,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(), InferenceError> {
+        let start = text_timing_enabled().then(Instant::now);
         let mut keep = prefix_with_completed_output(
             &self.cached_prompt,
             &self.cached_output,
@@ -2538,6 +2539,7 @@ impl Session<'_> {
             self.cached_prompt
                 .reserve(tokens.len().saturating_sub(keep));
         }
+        let decode_started = start.map(|_| Instant::now());
         for (chunk_index, chunk) in tokens[keep..].chunks(batch_size).enumerate() {
             ensure_active(cancelled)?;
             self.batch.clear();
@@ -2559,6 +2561,13 @@ impl Session<'_> {
                 self.cached_prompt.extend_from_slice(chunk);
             }
         }
+        if let (Some(start), Some(decode)) = (start, decode_started) {
+            crate::tui::logs::emit("text_timing", &format!(
+                "prefill prompt_tokens={} reused={} evaluated={} cache_ms={:.1} prefill_ms={:.1}",
+                tokens.len(), keep, tokens.len() - keep,
+                (decode - start).as_secs_f64() * 1000., decode.elapsed().as_secs_f64() * 1000.,
+            ));
+        }
         Ok(())
     }
 
@@ -2575,6 +2584,7 @@ impl Session<'_> {
         {
             self.prefill_tokens_evaluated = 0;
         }
+        let request_started = text_timing_enabled().then(Instant::now);
         let options = request.options;
         options.validate(config.context)?;
         ensure_active(cancelled)?;
@@ -2707,6 +2717,7 @@ impl Session<'_> {
             self.prefill_text(tokens, batch_size, cancelled)?;
             position = prompt_tokens as i32;
         }
+        let decode_started = request_started.map(|_| Instant::now());
         let vocab = model.vocab();
         let cache_output = self.reuse_prefix && !has_images;
         // Prefill consumed or invalidated the previous output checkpoint.
@@ -3031,8 +3042,20 @@ impl Session<'_> {
             output_checkpoint.truncate((position as usize).saturating_sub(prompt_tokens));
             self.cached_output = output_checkpoint;
         }
+        if let (Some(start), Some(decode)) = (request_started, decode_started) {
+            crate::tui::logs::emit("text_timing", &format!(
+                "done prompt_tokens={} output_tokens={} limit={} finish={} generation_ms={:.1} total_ms={:.1}",
+                prompt_tokens, result.completion_tokens, output_limit, result.finish_reason,
+                decode.elapsed().as_secs_f64() * 1000., start.elapsed().as_secs_f64() * 1000.,
+            ));
+        }
         Ok(result)
     }
+}
+
+fn text_timing_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("LMA_TEXT_TIMINGS").as_deref() == Some(std::ffi::OsStr::new("1")))
 }
 
 /// Native scores after bias/penalties/grammar, before temperature and top-p.
